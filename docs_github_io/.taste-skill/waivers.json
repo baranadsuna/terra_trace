@@ -1,0 +1,7 @@
+[
+  {
+    "check": "phone-number",
+    "target": "div.wrap > div.grid > ul.cite-list.span-6 > li:nth-of-type(7)",
+    "reason": "ISO 26324 peer-reviewed academic DOI 10.1016/0034-4257(79)90013-0 (Tucker 1979, Remote Sensing of Environment), required by Real DOI governance, not a telephone number."
+  }
+]

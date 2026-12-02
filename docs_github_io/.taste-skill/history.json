@@ -1,0 +1,20 @@
+{
+  "palettes": [
+    "cool-grey-cobalt"
+  ],
+  "types": [
+    "host"
+  ],
+  "dealt": [
+    "host",
+    "schibsted",
+    "chivo"
+  ],
+  "moments": [
+    {
+      "id": "counter-rolls",
+      "at": "2026-12-02T21:58:39.433Z",
+      "seed": "459ac77c"
+    }
+  ]
+}

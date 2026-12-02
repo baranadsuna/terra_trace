@@ -1,0 +1,22 @@
+[general]
+name=TerraTrace: Satellite Building & Canopy Extractor
+qgisMinimumVersion=3.22
+qgisMaximumVersion=4.99
+supportsQt6=True
+description=Automatic building footprint orthogonalization and individual tree crown delineation from RGB/multispectral satellite and orthophoto imagery within user-selected AOIs in EPSG:5253.
+version=1.0.1
+author=Baran Adsuna
+email=baranadsuna@github.io
+about=TerraTrace extracts vectorized building footprints and individual tree crowns directly from local GeoTIFF orthophotos or live XYZ/WMS satellite layers inside an interactive canvas rectangle, custom polygon, or vector AOI layer. Powered by a multiscale Morphological Building Index (MBI), roof spectral-shadow fusion, minimum-bounding-rectangle orthogonalization, NDVI/ExG-VARI vegetation radiometry, and marker-controlled immersion watershed crown segmentation. Enforces TUREF / TM30 (EPSG:5253) planar geometry, chunked low-RAM raster processing, full QGIS 3 & QGIS 4 (Qt5/Qt6) compatibility, and a clean design-system studio interface.
+tracker=https://github.com/baranadsuna/terra_trace/issues
+repository=https://github.com/baranadsuna/terra_trace
+homepage=https://baranadsuna.github.io/terra_trace/
+tags=satellite,remote sensing,buildings,trees,canopy,segmentation,obia,orthophoto,urban planning,epsg5253
+category=Raster
+icon=icon.png
+experimental=False
+deprecated=False
+hasProcessingProvider=yes
+license=GPL-3.0-or-later
+changelog=1.0.1 - Fixed QGIS startup ImportError by migrating Processing floating-point parameters to QgsProcessingParameterNumber (Type.Double) and hardening initProcessing registry registration across QGIS 3.44 and QGIS 4.
+  1.0.0 - Initial clean-room release: interactive canvas rectangle and polygon AOI tools, GeoTIFF + XYZ/WMS satellite block sampler in EPSG:5253, multiscale MBI + spectral roof & shadow building extractor with orthogonalization, NDVI/ExG-VARI + immersion watershed tree crown delineator, Processing Toolbox provider, and taste-system studio dock UI.

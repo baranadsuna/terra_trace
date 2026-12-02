@@ -1,0 +1,11 @@
+{
+ "page": "index.html",
+ "url": null,
+ "root": null,
+ "kind": "software",
+ "category": "Satellite building and tree extraction plugin for QGIS",
+ "primary": "Download QGIS plugin",
+ "rounds": 3,
+ "start": "2026-12-02T21:58:39.276Z",
+ "by": "gate.mjs --start"
+}
