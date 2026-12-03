@@ -4,10 +4,10 @@ qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Automatic building footprint orthogonalization and individual tree crown delineation from RGB/multispectral satellite and orthophoto imagery within user-selected AOIs in EPSG:5253.
-version=1.0.1
+version=2.0.0
 author=Baran Adsuna
 email=baranadsuna@github.io
-about=TerraTrace extracts vectorized building footprints and individual tree crowns directly from local GeoTIFF orthophotos or live XYZ/WMS satellite layers inside an interactive canvas rectangle, custom polygon, or vector AOI layer. Powered by a multiscale Morphological Building Index (MBI), roof spectral-shadow fusion, minimum-bounding-rectangle orthogonalization, NDVI/ExG-VARI vegetation radiometry, and marker-controlled immersion watershed crown segmentation. Enforces TUREF / TM30 (EPSG:5253) planar geometry, chunked low-RAM raster processing, full QGIS 3 & QGIS 4 (Qt5/Qt6) compatibility, and a clean design-system studio interface.
+about=TerraTrace extracts compact square/rectangular building footprints and individual tree crowns directly from local GeoTIFF orthophotos or live XYZ/WMS satellite layers inside an interactive canvas rectangle, custom polygon, or vector AOI layer. Powered by multiscale Morphological Building Index (MBI), up-sun shadow-backed roof recovery, dominant-grid compact quad synthesis, NDVI/ExG-VARI vegetation radiometry, and immersion watershed crown segmentation. Enforces TUREF / TM30 (EPSG:5253) planar geometry, adaptive multi-scale resolution (micro parcel to city scale), full QGIS 3 & QGIS 4 (Qt5/Qt6) compatibility, and a card-structured Studio UI.
 tracker=https://github.com/baranadsuna/terra_trace/issues
 repository=https://github.com/baranadsuna/terra_trace
 homepage=https://baranadsuna.github.io/terra_trace/
@@ -18,5 +18,6 @@ experimental=False
 deprecated=False
 hasProcessingProvider=yes
 license=GPL-3.0-or-later
-changelog=1.0.1 - Fixed QGIS startup ImportError by migrating Processing floating-point parameters to QgsProcessingParameterNumber (Type.Double) and hardening initProcessing registry registration across QGIS 3.44 and QGIS 4.
-  1.0.0 - Initial clean-room release: interactive canvas rectangle and polygon AOI tools, GeoTIFF + XYZ/WMS satellite block sampler in EPSG:5253, multiscale MBI + spectral roof & shadow building extractor with orthogonalization, NDVI/ExG-VARI + immersion watershed tree crown delineator, Processing Toolbox provider, and taste-system studio dock UI.
+changelog=2.0.0 - Major engine & GUI upgrade: added Compact Square/Quad building synthesis aligned to urban grid azimuth, up-sun shadow-backed concrete roof recovery, directional street suppression, adaptive multi-scale GSD across micro-parcel to city scales, singular Studio emblem icon, and redesigned card-based Studio UI.
+  1.0.1 - Fixed QGIS startup ImportError by migrating Processing floating-point parameters to QgsProcessingParameterNumber (Type.Double) and hardening initProcessing registry registration across QGIS 3.44 and QGIS 4.
+  1.0.0 - Initial clean-room release.

@@ -39,6 +39,7 @@ from .raster_sampler import (
     MAX_TILE_DIM,
     SampledPatch,
     iter_chunk_extents_epsg5253,
+    resolve_adaptive_gsd,
     sample_raster_patch_epsg5253,
 )
 
@@ -50,6 +51,8 @@ class ExtractionParameters:
     extract_buildings: bool = True
     extract_trees: bool = True
     profile_mode: str = "auto"           # "auto" | "urban_dense" | "suburban"
+    footprint_mode: str = "compact_quad" # "compact_quad" | "orthogonal" | "contour"
+    auto_scale_gsd: bool = True
     gsd_m: float = 0.30
     # Building parameters
     min_bldg_area_m2: float = 18.0
@@ -175,25 +178,197 @@ def compute_vegetation_index(patch: SampledPatch) -> Tuple[np.ndarray, bool]:
     return veg.astype(np.float32), False
 
 
+def estimate_urban_grid_angle(
+    patch: SampledPatch,
+    veg_index: np.ndarray,
+) -> Tuple[float, float]:
+    """
+    Estimate dominant urban street/building grid orientation modulo 90 deg
+    from Sobel edge gradients inside the AOI. Returns (angle_deg_in_0_90, strength).
+    """
+    lum = 0.299 * patch.rgb[..., 0] + 0.587 * patch.rgb[..., 1] + 0.114 * patch.rgb[..., 2]
+    gx = ndi.sobel(lum, axis=1)
+    gy = -ndi.sobel(lum, axis=0)
+    mag2 = gx * gx + gy * gy
+    mask = patch.aoi_mask & (veg_index < 0.38) & (mag2 > 1e-4)
+    if np.count_nonzero(mask) < 32:
+        return 0.0, 0.0
+
+    # Edges run perpendicular to gradient vectors; mod 90 aligns both building axes
+    theta = (np.degrees(np.arctan2(gy[mask], gx[mask])) + 90.0) % 90.0
+    weights = mag2[mask]
+    hist, _ = np.histogram(theta, bins=90, range=(0.0, 90.0), weights=weights)
+    hist_smooth = ndi.gaussian_filter1d(hist.astype(np.float64), sigma=2.0, mode="wrap")
+    total_w = float(hist_smooth.sum())
+    if total_w <= 1e-9:
+        return 0.0, 0.0
+    best_bin = int(np.argmax(hist_smooth))
+    peak_mass = float(hist_smooth[max(0, best_bin - 2) : min(90, best_bin + 3)].sum())
+    strength = min(1.0, peak_mass / total_w)
+    return float(best_bin + 0.5), float(strength)
+
+
+def _build_line_kernel(length_px: int, angle_deg: float) -> np.ndarray:
+    """Create a 2D boolean line structuring element rotated to `angle_deg`."""
+    L = max(3, int(length_px))
+    if L % 2 == 0:
+        L += 1
+    half = L // 2
+    rad = math.radians(angle_deg)
+    dx = math.cos(rad)
+    dy = -math.sin(rad)
+    k = np.zeros((L, L), dtype=bool)
+    steps = max(L * 2, 16)
+    for t in np.linspace(-half, half, steps):
+        cx = int(round(half + t * dx))
+        cy = int(round(half + t * dy))
+        if 0 <= cx < L and 0 <= cy < L:
+            k[cy, cx] = True
+    return k
+
+
+def _estimate_sun_vector(
+    shadow_mask: np.ndarray,
+    anchor_cue: np.ndarray,
+    aoi_mask: np.ndarray,
+) -> Tuple[float, float]:
+    """
+    Estimate 2D pixel-space direction (dx_col, dy_row) from cast shadows
+    toward adjacent sunlit/warm roofs. Falls back to NW/up-left (-0.55, -0.83)
+    typical of mid-morning Northern Hemisphere satellite acquisitions.
+    """
+    if not np.any(shadow_mask):
+        return -0.55, -0.83
+    ring = ndi.binary_dilation(shadow_mask, iterations=3) & (~shadow_mask) & aoi_mask
+    strong_anchors = ring & (anchor_cue > 0.42)
+    if np.count_nonzero(strong_anchors) < 16:
+        return -0.55, -0.83
+
+    # Compute local gradient of shadow distance toward anchor pixels
+    sy, sx = np.where(shadow_mask)
+    ay, ax = np.where(strong_anchors)
+    if sy.size > 800:
+        step = max(1, sy.size // 800)
+        sy, sx = sy[::step], sx[::step]
+    if ay.size > 800:
+        step = max(1, ay.size // 800)
+        ay, ax = ay[::step], ax[::step]
+
+    # For each sampled shadow pixel, find nearest anchor within ~16 px
+    dy_acc = 0.0
+    dx_acc = 0.0
+    cnt = 0
+    for y0, x0 in zip(sy, sx):
+        d2 = (ay - y0) ** 2 + (ax - x0) ** 2
+        j = int(np.argmin(d2))
+        if 1.0 <= d2[j] <= 256.0:
+            dist = math.sqrt(float(d2[j]))
+            dx_acc += (float(ax[j]) - float(x0)) / dist
+            dy_acc += (float(ay[j]) - float(y0)) / dist
+            cnt += 1
+    if cnt < 8:
+        return -0.55, -0.83
+    norm = math.hypot(dx_acc, dy_acc)
+    if norm < 1e-4:
+        return -0.55, -0.83
+    return dx_acc / norm, dy_acc / norm
+
+
+def _project_shadow_backed_roofs(
+    shadow_mask: np.ndarray,
+    lum: np.ndarray,
+    veg_index: np.ndarray,
+    shadow_thresh: float,
+    gsd: float,
+    ux: float,
+    uy: float,
+    aoi_mask: np.ndarray,
+) -> np.ndarray:
+    """
+    Recover neutral-colored concrete/grey apartment roofs immediately up-sun from
+    substantive cast building shadows (area >= 4 m²).
+    """
+    h, w = shadow_mask.shape
+    sh_lbls, n_sh = ndi.label(shadow_mask)
+    if n_sh == 0:
+        return np.zeros((h, w), dtype=np.float32)
+
+    min_sh_px = max(3, int(round(4.0 / max(gsd * gsd, 1e-4))))
+    counts = np.bincount(sh_lbls.ravel())
+    keep = counts >= min_sh_px
+    keep[0] = False
+    substantive_shadow = keep[sh_lbls]
+    if not np.any(substantive_shadow):
+        return np.zeros((h, w), dtype=np.float32)
+
+    # Walk up-sun from shadow boundaries from 1.0 m to 8.5 m, stopping at strong street/alley edges
+    gx = ndi.sobel(lum, axis=1)
+    gy = ndi.sobel(lum, axis=0)
+    edge_mag = np.hypot(gx, gy)
+    valid_edges = edge_mag[aoi_mask]
+    edge_wall_t = float(np.percentile(valid_edges, 78.0)) if valid_edges.size > 16 else 0.18
+    edge_barrier = edge_mag > max(edge_wall_t, 0.12)
+
+    non_roof_barrier = (~aoi_mask) | (veg_index >= 0.34) | (lum < shadow_thresh * 1.12)
+    sy, sx = np.where(substantive_shadow)
+    roof_support = np.zeros((h, w), dtype=np.float32)
+    max_steps = max(4, int(round(8.5 / max(gsd, 0.1))))
+    step_m = 0.70 / max(gsd, 0.1)
+
+    active = np.ones(sy.shape[0], dtype=bool)
+    for k in range(1, max_steps + 1):
+        if not np.any(active):
+            break
+        dist_px = k * step_m
+        ny = np.rint(sy[active] + uy * dist_px).astype(np.int32)
+        nx = np.rint(sx[active] + ux * dist_px).astype(np.int32)
+        inb = (ny >= 0) & (ny < h) & (nx >= 0) & (nx < w)
+        if not np.any(inb):
+            break
+        ny_v = ny[inb]
+        nx_v = nx[inb]
+        if k > 2:
+            # Stop after crossing a bright/dark roof edge or entering vegetation/shadow
+            ok = (~non_roof_barrier[ny_v, nx_v]) & (~(edge_barrier[ny_v, nx_v] & (k > 4)))
+            ny_v = ny_v[ok]
+            nx_v = nx_v[ok]
+            active_idx = np.where(active)[0][inb]
+            active[active_idx[~ok]] = False
+        if ny_v.size > 0:
+            decay = max(0.35, 1.0 - (k / float(max_steps + 2)) * 0.55)
+            np.maximum.at(roof_support, (ny_v, nx_v), np.float32(decay))
+
+    roof_support[non_roof_barrier] = 0.0
+    roof_support = ndi.gaussian_filter(roof_support, sigma=max(0.5, 0.35 / max(gsd, 0.1)))
+    return np.clip(roof_support, 0.0, 1.0).astype(np.float32)
+
+
 def compute_building_evidence(
     patch: SampledPatch,
     veg_index: np.ndarray,
     profile_mode: str = "auto",
+    grid_angle: float = 0.0,
 ) -> np.ndarray:
     """
     Compute multiscale OBIA Building Evidence Index in [0, 1] combining:
     1. Multiscale Morphological Building Index (MBI) white top-hat DMP (Huang & Zhang, 2011).
-    2. Terracotta / clay roof chromaticity + bright concrete/metal roof planar homogeneity.
-    3. Cast-shadow adjacency spatial boost & vegetation/water/asphalt suppression.
+    2. Illumination-invariant terracotta/warm roof chromaticity (covers sunlit & shaded roof slopes).
+    3. Planar bright/neutral roof homogeneity + cast-shadow up-sun roof recovery (grey/concrete roofs).
+    4. Directional street-corridor suppression along the urban grid azimuth.
     """
     eps = 1e-6
     r = patch.rgb[..., 0]
     g = patch.rgb[..., 1]
     b = patch.rgb[..., 2]
     gsd = max(0.5 * (patch.gsd_x + patch.gsd_y), 0.05)
+    h, w = r.shape
 
     # 1. Brightness & Multiscale White Top-Hat MBI (scales: 5 m, 12 m, 24 m)
     b_max = np.maximum(np.maximum(r, g), b)
+    b_min = np.minimum(np.minimum(r, g), b)
+    sat = (b_max - b_min) / (b_max + eps)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+
     scales_m = (5.0, 12.0, 24.0) if profile_mode != "suburban" else (6.0, 15.0, 30.0)
     wth_acc = np.zeros_like(b_max, dtype=np.float32)
     for sm in scales_m:
@@ -206,49 +381,81 @@ def compute_building_evidence(
     mbi = wth_acc / float(len(scales_m))
     valid_mbi = mbi[patch.aoi_mask]
     mbi_p98 = float(np.percentile(valid_mbi, 98.5)) if valid_mbi.size > 16 else 0.25
-    mbi_norm = np.clip((mbi - 0.03) / max(mbi_p98, 0.20), 0.0, 1.0)
+    mbi_norm = np.clip((mbi - 0.02) / max(mbi_p98, 0.18), 0.0, 1.0)
 
-    # 2. Terracotta / red-tile chromatic cue (Anatolian & Mediterranean roofs)
-    terra_raw = 0.65 * ((r - g) / (r + g + eps)) + 0.35 * ((r - b) / (r + b + eps))
-    terra_norm = np.clip((terra_raw - 0.05) / 0.24, 0.0, 1.0) * (r > 0.20).astype(np.float32)
+    # 2. Illumination-invariant warm/terracotta roof chromaticity (captures shaded pitched facets too)
+    warm_rb = (r - b) / (r + b + eps)
+    warm_rg = (r - g) / (r + g + eps)
+    terra_raw = 0.55 * warm_rb + 0.45 * warm_rg
+    terra_norm = np.clip((terra_raw - 0.035) / 0.21, 0.0, 1.0) * (
+        (r > g * 1.01) & (lum > 0.11)
+    ).astype(np.float32)
 
-    # 3. Concrete / membrane / bright roof planar cue (must stand clearly above scene median ground)
+    # 3. Concrete / membrane / bright roof planar cue
     valid_bmax = b_max[patch.aoi_mask]
     scene_med = float(np.median(valid_bmax)) if valid_bmax.size > 16 else 0.45
-    bright_floor = max(0.45, min(0.72, scene_med + 0.14))
+    bright_floor = max(0.42, min(0.70, scene_med + 0.10))
     local_mean = ndi.uniform_filter(b_max, size=3)
     local_sq = ndi.uniform_filter(b_max * b_max, size=3)
     local_std = np.sqrt(np.maximum(local_sq - local_mean * local_mean, 0.0))
-    homogeneity = np.clip(1.0 - (local_std / 0.14), 0.0, 1.0)
-    bright_roof = np.clip((b_max - bright_floor) / max(0.92 - bright_floor, 0.18), 0.0, 1.0) * (0.45 + 0.55 * homogeneity)
+    homogeneity = np.clip(1.0 - (local_std / 0.15), 0.0, 1.0)
+    bright_roof = np.clip((b_max - bright_floor) / max(0.92 - bright_floor, 0.18), 0.0, 1.0) * (
+        0.48 + 0.52 * homogeneity
+    )
 
-    # 4. Cast-shadow adjacency boost (dark low-luminance regions next to elevated roofs)
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    # 4. Cast-shadow detection + directional up-sun roof recovery (captures grey/beige roofs)
     valid_lum = lum[patch.aoi_mask]
-    shadow_q = float(np.percentile(valid_lum, 16.0)) if valid_lum.size > 16 else 0.16
-    shadow_thresh = min(max(shadow_q, 0.08), 0.24)
-    shadow_mask = (lum < shadow_thresh) & (veg_index < 0.35) & patch.aoi_mask
-    dil_px = max(2, min(25, int(round(3.5 / gsd))))
+    shadow_q = float(np.percentile(valid_lum, 18.0)) if valid_lum.size > 16 else 0.16
+    shadow_thresh = min(max(shadow_q, 0.09), 0.26)
+    shadow_mask = (lum < shadow_thresh) & (veg_index < 0.32) & patch.aoi_mask
+    dil_px = max(2, min(20, int(round(3.2 / gsd))))
     near_shadow = ndi.binary_dilation(shadow_mask, iterations=dil_px).astype(np.float32)
+
+    anchor_cue = np.maximum(terra_norm, 0.55 * mbi_norm + 0.45 * bright_roof)
+    ux, uy = _estimate_sun_vector(shadow_mask, anchor_cue, patch.aoi_mask)
+    shadow_backed = _project_shadow_backed_roofs(
+        shadow_mask, lum, veg_index, shadow_thresh, gsd, ux, uy, patch.aoi_mask
+    )
 
     # Profile weighting
     if profile_mode == "urban_dense":
-        roof_core = np.maximum(0.55 * mbi_norm + 0.45 * bright_roof, 0.88 * terra_norm + 0.22 * mbi_norm)
+        roof_core = np.maximum(0.54 * mbi_norm + 0.46 * bright_roof, 0.90 * terra_norm + 0.22 * mbi_norm)
     elif profile_mode == "suburban":
-        roof_core = np.maximum(0.60 * mbi_norm + 0.40 * bright_roof, 0.82 * terra_norm + 0.25 * mbi_norm)
+        roof_core = np.maximum(0.58 * mbi_norm + 0.42 * bright_roof, 0.85 * terra_norm + 0.24 * mbi_norm)
     else:
-        roof_core = np.maximum(0.52 * mbi_norm + 0.48 * bright_roof, 0.85 * terra_norm + 0.24 * mbi_norm)
+        roof_core = np.maximum(0.52 * mbi_norm + 0.48 * bright_roof, 0.88 * terra_norm + 0.22 * mbi_norm)
 
-    evidence = roof_core * (0.86 + 0.18 * near_shadow)
+    # Fuse shadow-backed concrete roof support without promoting bare ground
+    concrete_backed = shadow_backed * (0.45 + 0.55 * homogeneity) * np.clip((lum - shadow_thresh) / 0.28, 0.25, 1.0)
+    evidence = np.maximum(roof_core * (0.86 + 0.18 * near_shadow), 0.84 * concrete_backed)
 
-    # Suppress vegetation, water bodies, and dark asphalt/shadows directly
+    # 5. Directional street corridor suppression (removes long neutral grey asphalt ribbons)
+    span_m = min(h, w) * gsd
+    road_len_m = min(max(18.0, span_m * 0.42), 30.0)
+    road_len_px = max(7, int(round(road_len_m / gsd)))
+    lum_p82 = float(np.percentile(valid_lum, 82.0)) if valid_lum.size > 16 else 0.72
+    road_cand = (
+        (sat < 0.17)
+        & (veg_index < 0.26)
+        & (terra_norm < 0.20)
+        & (lum >= shadow_thresh * 1.05)
+        & (lum <= max(lum_p82, 0.62))
+        & (mbi_norm < 0.34)
+        & patch.aoi_mask
+    )
+    if np.any(road_cand) and road_len_px <= max(h, w):
+        k_u = _build_line_kernel(road_len_px, grid_angle)
+        k_v = _build_line_kernel(road_len_px, grid_angle + 90.0)
+        road_corridors = ndi.binary_opening(road_cand, structure=k_u) | ndi.binary_opening(road_cand, structure=k_v)
+    else:
+        road_corridors = np.zeros((h, w), dtype=bool)
+
     water_mask = (b > r + 0.05) & (b > g + 0.02) & (lum < 0.42)
-    dark_asphalt = (lum < shadow_thresh * 1.15) & (terra_norm < 0.15)
-    neutral_grey_road = (np.abs(r - g) < 0.035) & (np.abs(g - b) < 0.045) & (b_max < 0.48) & (mbi_norm < 0.28)
+    dark_asphalt = (lum < shadow_thresh * 1.12) & (terra_norm < 0.15)
 
     evidence = evidence * np.clip(1.0 - 1.35 * veg_index, 0.0, 1.0)
     evidence[water_mask | dark_asphalt] = 0.0
-    evidence[neutral_grey_road] *= 0.35
+    evidence[road_corridors] *= 0.22
     evidence[~patch.aoi_mask] = 0.0
     return np.clip(evidence, 0.0, 1.0).astype(np.float32)
 
@@ -449,58 +656,341 @@ def regularize_building_footprint(
     return simp, rectangularity, obb_angle
 
 
+def _angular_diff_mod90(a: float, b: float) -> float:
+    """Minimum angular distance between two orientations modulo 90 degrees."""
+    d = abs((a - b) % 90.0)
+    return min(d, 90.0 - d)
+
+
+def _split_touching_roof_blobs(
+    mask: np.ndarray,
+    evidence: np.ndarray,
+    thresh: float,
+    gsd: float,
+    min_bldg_area_m2: float,
+) -> np.ndarray:
+    """
+    Separate merged row-house / adjacent apartment roof blobs (> 320 m² and span > 25 m)
+    using core-threshold roof seeds + hybrid EDT/evidence immersion watershed.
+    """
+    lbls, num = ndi.label(mask)
+    if num == 0:
+        return lbls.astype(np.int32)
+
+    edt_m = ndi.distance_transform_edt(mask) * gsd
+    edt_smooth = ndi.gaussian_filter(edt_m, sigma=max(0.6, 0.65 / max(gsd, 0.1)))
+    ev_smooth = ndi.gaussian_filter(evidence, sigma=max(0.5, 0.55 / max(gsd, 0.1)))
+    slices = ndi.find_objects(lbls)
+    out = np.zeros_like(lbls, dtype=np.int32)
+    next_id = 1
+    px_area = gsd * gsd
+    win_px = max(5, int(round(9.5 / max(gsd, 0.1))))
+    if win_px % 2 == 0:
+        win_px += 1
+
+    for comp_id, sl in enumerate(slices, start=1):
+        if sl is None:
+            continue
+        sub_mask = lbls[sl] == comp_id
+        area_m2 = float(np.count_nonzero(sub_mask)) * px_area
+        span_x = (sl[1].stop - sl[1].start) * gsd
+        span_y = (sl[0].stop - sl[0].start) * gsd
+        if area_m2 <= 320.0 or max(span_x, span_y) <= 25.0:
+            out[sl][sub_mask] = next_id
+            next_id += 1
+            continue
+
+        sub_edt = edt_smooth[sl] * sub_mask
+        sub_ev = ev_smooth[sl] * sub_mask
+        max_e = max(float(sub_edt.max()), 1e-4)
+        dome = (0.55 * (sub_edt / max_e) + 0.45 * np.clip(sub_ev, 0.0, 1.0)) * sub_mask
+
+        # 1. Try high-confidence roof core seeds first when blob is large (> 700 m²)
+        seed_lbls = np.zeros_like(sub_mask, dtype=np.int32)
+        n_seeds = 0
+        if area_m2 > 700.0:
+            core_t = min(0.80, thresh + 0.11)
+            core_mask = sub_mask & (sub_ev >= core_t)
+            c_lbls, c_num = ndi.label(core_mask)
+            if c_num >= 2:
+                min_core_px = max(4, int(round(min_bldg_area_m2 * 0.35 / max(px_area, 1e-6))))
+                c_counts = np.bincount(c_lbls.ravel())
+                valid_cids = [cid for cid in range(1, c_num + 1) if c_counts[cid] >= min_core_px]
+                if len(valid_cids) >= 2:
+                    for sid, cid in enumerate(valid_cids, start=1):
+                        seed_lbls[c_lbls == cid] = sid
+                    n_seeds = len(valid_cids)
+
+        # 2. Fall back to dome local maxima with pinch check
+        if n_seeds < 2:
+            peaks = (dome == ndi.maximum_filter(dome, size=(win_px, win_px))) & sub_mask & (sub_edt >= 3.2)
+            py_idx, px_idx = np.where(peaks)
+            if py_idx.size >= 2:
+                order = np.argsort(-dome[py_idx, px_idx])
+                accepted_peaks: List[Tuple[int, int]] = []
+                for idx_p in order:
+                    cy, cx = int(py_idx[idx_p]), int(px_idx[idx_p])
+                    val_c = float(dome[cy, cx])
+                    has_pinch = True
+                    for ay, ax in accepted_peaks:
+                        ts = np.linspace(0.0, 1.0, 16)
+                        ly = np.rint(cy + ts * (ay - cy)).astype(np.int32)
+                        lx = np.rint(cx + ts * (ax - cx)).astype(np.int32)
+                        saddle = float(np.min(dome[ly, lx]))
+                        min_p = min(val_c, float(dome[ay, ax]))
+                        if saddle >= 0.86 * min_p and area_m2 <= 800.0:
+                            has_pinch = False
+                            break
+                    if has_pinch:
+                        accepted_peaks.append((cy, cx))
+                if len(accepted_peaks) >= 2:
+                    seed_lbls.fill(0)
+                    for sid, (ay, ax) in enumerate(accepted_peaks, start=1):
+                        seed_lbls[ay, ax] = sid
+                    n_seeds = len(accepted_peaks)
+
+        if n_seeds < 2:
+            out[sl][sub_mask] = next_id
+            next_id += 1
+            continue
+
+        ws = seed_lbls.copy()
+        for lv in np.linspace(0.95, 0.0, 22):
+            subm = sub_mask & (dome >= float(lv))
+            unlab = subm & (ws == 0)
+            if np.any(unlab) and np.any(ws > 0):
+                idx = ndi.distance_transform_edt(ws == 0, return_distances=False, return_indices=True)
+                nearest = ws[idx[0], idx[1]]
+                cc, _ = ndi.label(subm)
+                s_cc = np.unique(cc[ws > 0])
+                valid_f = unlab & np.isin(cc, s_cc)
+                ws[valid_f] = nearest[valid_f]
+
+        unseeded = sub_mask & (ws == 0)
+        if np.any(unseeded):
+            ex, ne = ndi.label(unseeded)
+            if ne > 0:
+                ws = np.where(ex > 0, ex + int(ws.max()), ws)
+
+        for sid in np.unique(ws):
+            if sid <= 0:
+                continue
+            part = ws == sid
+            out[sl][part] = next_id
+            next_id += 1
+
+    return out
+
+
+def fit_compact_building_quad(
+    labels: np.ndarray,
+    lbl: int,
+    obj_slice: Tuple[slice, slice],
+    raw_geom: QgsGeometry,
+    patch: SampledPatch,
+    grid_angle: float,
+    grid_strength: float,
+    params: ExtractionParameters,
+) -> Optional[Tuple[QgsGeometry, float, float]]:
+    """
+    Synthesize a crisp, compact 4-corner rectangular/square architectural footprint
+    aligned to the dominant urban grid or roof OBB azimuth, ignoring thin shadow tendrils.
+    Returns (quad_geom_5253, rectangularity=1.0, theta_deg) or None if rejected.
+    """
+    obb_res = raw_geom.orientedMinimumBoundingBox()
+    obb_area = max(float(obb_res[1] or raw_geom.area()), 1e-6)
+    obb_angle = float(obb_res[2] or 0.0)
+    obb_w = float(obb_res[3] or 1.0)
+    obb_h = float(obb_res[4] or 1.0)
+    raw_rect = raw_geom.area() / obb_area
+    aspect = max(obb_w, obb_h) / max(min(obb_w, obb_h), 0.1)
+
+    # Lock to neighborhood grid azimuth when compatible or near-square
+    theta = obb_angle
+    if grid_strength >= 0.12 and (_angular_diff_mod90(obb_angle, grid_angle) <= 24.0 or aspect < 1.38):
+        theta = grid_angle
+
+    sub = labels[obj_slice] == lbl
+    ry, rx = np.where(sub)
+    if rx.size < 4:
+        return None
+    gy_idx = ry + obj_slice[0].start
+    gx_idx = rx + obj_slice[1].start
+
+    gt = patch.geotransform
+    px_x = gt[0] + (gx_idx.astype(np.float64) + 0.5) * gt[1] + (gy_idx.astype(np.float64) + 0.5) * gt[2]
+    px_y = gt[3] + (gx_idx.astype(np.float64) + 0.5) * gt[4] + (gy_idx.astype(np.float64) + 0.5) * gt[5]
+
+    cx = float(np.mean(px_x))
+    cy = float(np.mean(px_y))
+    rad = math.radians(theta)
+    ux, uy = math.cos(rad), math.sin(rad)
+    vx, vy = -math.sin(rad), math.cos(rad)
+
+    dx = px_x - cx
+    dy = px_y - cy
+    u = dx * ux + dy * uy
+    v = dx * vx + dy * vy
+
+    # Robust 3.5% - 96.5% quantile bounds reject noisy perimeter tendrils while preserving roof span
+    u_lo, u_hi = np.percentile(u, [3.5, 96.5])
+    v_lo, v_hi = np.percentile(v, [3.5, 96.5])
+    gsd = max(0.5 * (patch.gsd_x + patch.gsd_y), 0.05)
+
+    u_mid = 0.5 * (u_lo + u_hi)
+    v_mid = 0.5 * (v_lo + v_hi)
+    half_u = 0.5 * (u_hi - u_lo) * (1.0 / 0.93) + 0.45 * gsd
+    half_v = 0.5 * (v_hi - v_lo) * (1.0 / 0.93) + 0.45 * gsd
+
+    min_side = max(4.2, math.sqrt(max(params.min_bldg_area_m2, 10.0) * 0.60))
+    half_u = max(half_u, 0.5 * min_side)
+    half_v = max(half_v, 0.5 * min_side)
+
+    # Prevent irregular shadow/ledge tails from inflating quad area beyond actual roof footprint
+    raw_box_area = 4.0 * half_u * half_v
+    if raw_rect < 0.72 and raw_box_area > raw_geom.area() * 1.24:
+        shrink = math.sqrt((raw_geom.area() * 1.15) / max(raw_box_area, 1e-6))
+        half_u = max(0.5 * min_side, half_u * shrink)
+        half_v = max(0.5 * min_side, half_v * shrink)
+
+    width_m = 2.0 * half_u
+    height_m = 2.0 * half_v
+    quad_aspect = max(width_m, height_m) / max(min(width_m, height_m), 0.1)
+    if quad_aspect > 3.8 and raw_rect < 0.42:
+        return None
+
+    corners_uv = [
+        (u_mid - half_u, v_mid - half_v),
+        (u_mid + half_u, v_mid - half_v),
+        (u_mid + half_u, v_mid + half_v),
+        (u_mid - half_u, v_mid + half_v),
+    ]
+    ring = [QgsPointXY(cx + cu * ux + cv * vx, cy + cu * uy + cv * vy) for cu, cv in corners_uv]
+    ring.append(QgsPointXY(ring[0].x(), ring[0].y()))
+    quad_geom = QgsGeometry.fromPolygonXY([ring])
+    if quad_geom is None or quad_geom.isEmpty() or not quad_geom.isGeosValid():
+        return None
+    return quad_geom, 1.0, theta
+
+
+def _resolve_quad_overlaps(records: List[ExtractedFeatureRecord]) -> List[ExtractedFeatureRecord]:
+    """
+    Ensure adjacent compact building quads never overlap:
+    - Heavy overlap (>= 35% of smaller box) -> drop lower-confidence duplicate.
+    - Minor edge overlap -> trim cleanly via planar difference without re-inflating OBB.
+    """
+    if len(records) <= 1:
+        return records
+    ordered = sorted(records, key=lambda r: (r.confidence, r.area_m2), reverse=True)
+    kept: List[ExtractedFeatureRecord] = []
+
+    for cand in ordered:
+        c_geom = cand.geometry_5253
+        c_bbox = c_geom.boundingBox()
+        drop = False
+        for existing in kept:
+            if not c_bbox.intersects(existing.geometry_5253.boundingBox()):
+                continue
+            inter = c_geom.intersection(existing.geometry_5253)
+            if inter is None or inter.isEmpty():
+                continue
+            ia = inter.area()
+            if ia <= 0.1:
+                continue
+            min_a = max(min(c_geom.area(), existing.geometry_5253.area()), 1e-6)
+            if (ia / min_a) >= 0.35:
+                drop = True
+                break
+            trimmed = c_geom.difference(existing.geometry_5253.buffer(0.45, 2))
+            if trimmed is None or trimmed.isEmpty() or trimmed.area() < 0.45 * cand.area_m2:
+                drop = True
+                break
+            if trimmed.isMultipart():
+                parts = trimmed.asMultiPolygon()
+                if not parts:
+                    drop = True
+                    break
+                trimmed = max(
+                    (QgsGeometry.fromPolygonXY(p) for p in parts),
+                    key=lambda g: g.area(),
+                )
+            c_geom = trimmed
+            c_bbox = c_geom.boundingBox()
+
+        if not drop:
+            cand.geometry_5253 = c_geom
+            cand.area_m2 = round(c_geom.area(), 2)
+            cand.perimeter_m = round(max(c_geom.length(), 1e-6), 2)
+            kept.append(cand)
+
+    for idx, rec in enumerate(kept, start=1):
+        rec.feature_id = idx
+    return kept
+
+
 def _extract_buildings_from_patch(
     patch: SampledPatch,
     veg_index: np.ndarray,
     params: ExtractionParameters,
     start_id: int = 1,
 ) -> List[ExtractedFeatureRecord]:
-    """Segment, filter, and orthogonalize building footprints on a single EPSG:5253 patch."""
-    evidence = compute_building_evidence(patch, veg_index, profile_mode=params.profile_mode)
-    valid_ev = evidence[patch.aoi_mask & (evidence > 0.02)]
-    if valid_ev.size < 16:
+    """Segment, filter, and synthesize compact or orthogonal building footprints on an EPSG:5253 patch."""
+    grid_angle, grid_strength = estimate_urban_grid_angle(patch, veg_index)
+    evidence = compute_building_evidence(
+        patch, veg_index, profile_mode=params.profile_mode, grid_angle=grid_angle
+    )
+    all_ev = evidence[patch.aoi_mask]
+    if all_ev.size < 16 or float(np.max(all_ev)) <= 0.05:
         return []
 
-    otsu_t = compute_otsu_threshold(valid_ev)
-    # Blend Otsu automatic threshold with user sensitivity (higher sensitivity -> lower threshold)
-    sens_shift = (0.50 - float(params.roof_sensitivity)) * 0.36
-    thresh = float(np.clip(otsu_t + sens_shift, 0.14, 0.78))
+    # Include full AOI background in Otsu so bimodal separation isolates background vs ALL roofs (concrete + terracotta)
+    otsu_t = compute_otsu_threshold(all_ev)
+    sens_shift = (0.50 - float(params.roof_sensitivity)) * 0.34
+    thresh = float(np.clip(otsu_t + sens_shift, 0.22, 0.58))
 
     gsd = max(0.5 * (patch.gsd_x + patch.gsd_y), 0.05)
     mask = (evidence >= thresh) & patch.aoi_mask
 
-    # Morphological cleanup scaled to meters
-    open_px = max(2, min(7, int(round(0.8 / gsd))))
-    close_px = max(3, min(9, int(round(1.3 / gsd))))
-    mask = ndi.binary_opening(mask, structure=np.ones((open_px, open_px), dtype=bool))
-    mask = ndi.binary_closing(mask, structure=np.ones((close_px, close_px), dtype=bool))
+    # Scale-safe morphological cleanup (keep closing small so side-yards never bridge buildings)
+    open_px = 1 if gsd >= 0.65 else max(2, min(4, int(round(0.9 / gsd))))
+    close_px = 1 if gsd >= 0.70 else max(2, min(3, int(round(0.8 / gsd))))
+    if open_px > 1:
+        mask = ndi.binary_opening(mask, structure=np.ones((open_px, open_px), dtype=bool))
+    if close_px > 1:
+        mask = ndi.binary_closing(mask, structure=np.ones((close_px, close_px), dtype=bool))
     mask = ndi.binary_fill_holes(mask) & patch.aoi_mask
 
-    labels, num_labels = ndi.label(mask)
-    if num_labels == 0:
+    if params.footprint_mode == "compact_quad":
+        labels = _split_touching_roof_blobs(mask, evidence, thresh, gsd, params.min_bldg_area_m2)
+    else:
+        labels, _ = ndi.label(mask)
+
+    if int(labels.max()) == 0:
         return []
 
     # Fast pixel-count pre-filter before GDAL polygonize
     px_area = patch.gsd_x * patch.gsd_y
-    min_px = max(4, int(math.floor(params.min_bldg_area_m2 * 0.65 / max(px_area, 1e-6))))
+    min_px = max(2, int(math.floor(params.min_bldg_area_m2 * 0.45 / max(px_area, 1e-6))))
     counts = np.bincount(labels.ravel())
     keep_lut = counts >= min_px
     keep_lut[0] = False
     labels = np.where(keep_lut[labels], labels, 0).astype(np.int32)
 
     raw_polys = _polygonize_label_array(labels, patch.geotransform)
+    if not raw_polys:
+        return []
+
+    obj_slices = ndi.find_objects(labels)
+    present_lbls = [lbl for lbl, _ in raw_polys]
+    mean_scores = ndi.mean(evidence, labels=labels, index=present_lbls)
+
     records: List[ExtractedFeatureRecord] = []
     next_id = start_id
 
-    # Mean evidence per label in O(N) via ndimage.mean
-    present_lbls = [lbl for lbl, _ in raw_polys]
-    mean_scores = (
-        ndi.mean(evidence, labels=labels, index=present_lbls) if present_lbls else []
-    )
-
     for (lbl, raw_geom), mean_ev in zip(raw_polys, mean_scores):
         area_raw = raw_geom.area()
-        if area_raw < params.min_bldg_area_m2 or area_raw > params.max_bldg_area_m2:
+        min_raw_gate = params.min_bldg_area_m2 * (0.55 if params.footprint_mode == "compact_quad" else 0.85)
+        if area_raw < min_raw_gate or area_raw > params.max_bldg_area_m2:
             continue
 
         obb_res = raw_geom.orientedMinimumBoundingBox()
@@ -510,17 +1000,35 @@ def _extract_buildings_from_patch(
         obb_area = max(float(obb_res[1] or area_raw), 1e-6)
         raw_rect = area_raw / obb_area
 
-        # Reject thin winding road segments (high elongation + low rectangularity)
-        if elongation > 8.5 and raw_rect < 0.36:
+        # Reject winding road strips
+        if elongation > 6.0 and raw_rect < 0.38:
             continue
         if raw_rect < 0.22:
             continue
 
-        reg_geom, rect_score, angle_deg = regularize_building_footprint(
-            raw_geom,
-            simplify_tol_m=params.simplify_tol_m,
-            orthogonalize=params.orthogonalize,
-        )
+        if params.footprint_mode == "compact_quad":
+            sl = obj_slices[lbl - 1] if 0 <= (lbl - 1) < len(obj_slices) else None
+            if sl is None:
+                continue
+            fitted = fit_compact_building_quad(
+                labels, lbl, sl, raw_geom, patch, grid_angle, grid_strength, params
+            )
+            if fitted is None:
+                continue
+            reg_geom, rect_score, angle_deg = fitted
+        elif params.footprint_mode == "contour":
+            reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                raw_geom,
+                simplify_tol_m=params.simplify_tol_m,
+                orthogonalize=False,
+            )
+        else:
+            reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                raw_geom,
+                simplify_tol_m=params.simplify_tol_m,
+                orthogonalize=params.orthogonalize,
+            )
+
         final_area = reg_geom.area()
         if final_area < params.min_bldg_area_m2 or final_area > params.max_bldg_area_m2:
             continue
@@ -546,6 +1054,9 @@ def _extract_buildings_from_patch(
             )
         )
         next_id += 1
+
+    if params.footprint_mode == "compact_quad":
+        records = _resolve_quad_overlaps(records)
 
     return records
 
@@ -574,8 +1085,9 @@ def _extract_trees_from_patch(
     gsd = max(0.5 * (patch.gsd_x + patch.gsd_y), 0.05)
     canopy_mask = (veg_index >= thresh) & patch.aoi_mask
 
-    open_px = max(2, min(5, int(round(0.6 / gsd))))
-    canopy_mask = ndi.binary_opening(canopy_mask, structure=np.ones((open_px, open_px), dtype=bool))
+    open_px = 1 if gsd >= 0.65 else max(2, min(5, int(round(0.6 / gsd))))
+    if open_px > 1:
+        canopy_mask = ndi.binary_opening(canopy_mask, structure=np.ones((open_px, open_px), dtype=bool))
     canopy_mask = ndi.binary_fill_holes(canopy_mask) & patch.aoi_mask
 
     if not np.any(canopy_mask):
@@ -621,7 +1133,7 @@ def _extract_trees_from_patch(
         crown_labels, _ = ndi.label(canopy_mask)
 
     px_area = patch.gsd_x * patch.gsd_y
-    min_px = max(3, int(math.floor(params.min_crown_area_m2 * 0.70 / max(px_area, 1e-6))))
+    min_px = max(2, int(math.floor(params.min_crown_area_m2 * 0.65 / max(px_area, 1e-6))))
     counts = np.bincount(crown_labels.ravel())
     keep_lut = counts >= min_px
     keep_lut[0] = False
@@ -745,11 +1257,17 @@ def run_extraction_pipeline(
         bbox.yMaximum() + pad_m,
     )
 
-    chunks = list(iter_chunk_extents_epsg5253(padded_ext, params.gsd_m, max_tile_px=MAX_TILE_DIM))
+    effective_gsd = resolve_adaptive_gsd(
+        bbox,
+        params.gsd_m,
+        auto_scale=getattr(params, "auto_scale_gsd", True),
+        max_tile_px=1600,
+    )
+    chunks = list(iter_chunk_extents_epsg5253(padded_ext, effective_gsd, max_tile_px=1600))
     all_buildings: List[ExtractedFeatureRecord] = []
     all_trees: List[ExtractedFeatureRecord] = []
     used_nir_any = False
-    sampled_gsd = float(params.gsd_m)
+    sampled_gsd = float(effective_gsd)
 
     for idx, chunk_rect in enumerate(chunks):
         if progress_cb is not None:
@@ -763,7 +1281,7 @@ def run_extraction_pipeline(
         patch = sample_raster_patch_epsg5253(
             raster_layer=raster_layer,
             window_5253=chunk_rect,
-            gsd_m=params.gsd_m,
+            gsd_m=effective_gsd,
             aoi_geom_5253=aoi_geom_5253,
             max_dim=MAX_TILE_DIM,
         )
@@ -793,7 +1311,7 @@ def run_extraction_pipeline(
     preview_patch = sample_raster_patch_epsg5253(
         raster_layer=raster_layer,
         window_5253=padded_ext,
-        gsd_m=max(params.gsd_m, max(padded_ext.width(), padded_ext.height()) / 900.0),
+        gsd_m=max(effective_gsd, max(padded_ext.width(), padded_ext.height()) / 900.0),
         aoi_geom_5253=aoi_geom_5253,
         max_dim=900,
     )

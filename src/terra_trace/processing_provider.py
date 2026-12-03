@@ -15,6 +15,7 @@ from qgis.core import (
     QgsProcessingAlgorithm,
     QgsProcessingException,
     QgsProcessingParameterBoolean,
+    QgsProcessingParameterEnum,
     QgsProcessingParameterFeatureSink,
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterNumber,
@@ -41,6 +42,8 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
     INPUT_AOI = "INPUT_AOI"
     EXTRACT_BUILDINGS = "EXTRACT_BUILDINGS"
     EXTRACT_TREES = "EXTRACT_TREES"
+    FOOTPRINT_MODE = "FOOTPRINT_MODE"
+    AUTO_SCALE_GSD = "AUTO_SCALE_GSD"
     GSD_M = "GSD_M"
     ROOF_SENSITIVITY = "ROOF_SENSITIVITY"
     MIN_BLDG_AREA = "MIN_BLDG_AREA"
@@ -86,6 +89,15 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
         )
         self.addParameter(QgsProcessingParameterBoolean(self.EXTRACT_BUILDINGS, "Extract Building Footprints", True))
         self.addParameter(QgsProcessingParameterBoolean(self.EXTRACT_TREES, "Extract Individual Tree Crowns", True))
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.FOOTPRINT_MODE,
+                "Building Footprint Shape",
+                options=["Compact Square / Quad (Recommended)", "Orthogonal Multi-Wing", "Exact Contour"],
+                defaultValue=0,
+            )
+        )
+        self.addParameter(QgsProcessingParameterBoolean(self.AUTO_SCALE_GSD, "Auto-Scale Resolution Across All Zooms", True))
         self.addParameter(QgsProcessingParameterNumber(self.GSD_M, "Sampling Ground Resolution (m/px)", type=_DOUBLE_TYPE, defaultValue=0.30, minValue=0.05, maxValue=5.0))
         self.addParameter(QgsProcessingParameterNumber(self.ROOF_SENSITIVITY, "Building Roof Sensitivity (0.10 - 0.90)", type=_DOUBLE_TYPE, defaultValue=0.52, minValue=0.10, maxValue=0.90))
         self.addParameter(QgsProcessingParameterNumber(self.MIN_BLDG_AREA, "Minimum Building Footprint Area (m²)", type=_DOUBLE_TYPE, defaultValue=18.0, minValue=2.0, maxValue=5000.0))
@@ -120,9 +132,13 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
             raise QgsProcessingException("Study area polygon source contains no valid geometries.")
 
         aoi_geom_5253 = QgsGeometry.unaryUnion(geoms) if len(geoms) > 1 else geoms[0]
+        mode_idx = self.parameterAsEnum(parameters, self.FOOTPRINT_MODE, context)
+        footprint_mode = ("compact_quad", "orthogonal", "contour")[min(max(int(mode_idx), 0), 2)]
         params = ExtractionParameters(
             extract_buildings=self.parameterAsBool(parameters, self.EXTRACT_BUILDINGS, context),
             extract_trees=self.parameterAsBool(parameters, self.EXTRACT_TREES, context),
+            footprint_mode=footprint_mode,
+            auto_scale_gsd=self.parameterAsBool(parameters, self.AUTO_SCALE_GSD, context),
             gsd_m=self.parameterAsDouble(parameters, self.GSD_M, context),
             roof_sensitivity=self.parameterAsDouble(parameters, self.ROOF_SENSITIVITY, context),
             min_bldg_area_m2=self.parameterAsDouble(parameters, self.MIN_BLDG_AREA, context),

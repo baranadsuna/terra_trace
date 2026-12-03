@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-TerraTrace - Taste-System Studio Dock Widget (Qt5 & Qt6 Compatible).
+TerraTrace - Architectural Studio Dock Widget (v2.0.0, Qt5 & Qt6 Compatible).
 
-Applies design-taste-frontend (tasteskill 2.5.1) system rules directly to PyQGIS Qt GUI:
-- 90–95% neutral architecture (#FFFFFF ground, #F4F4F4 flat surface, #111111 warm near-black ink,
-  #6B6B6B >= 4.5:1 muted labels, 1px #E2E2E2 hairlines, zero nested box-in-a-box clutter, zero violet).
-- Single action accent (#1A4BE0 cobalt) exclusively on the 44px primary CTA ("Extract features →"),
-  active tab indicator, and focus state; all secondary actions share one flat 1px-bordered style.
-- Strict 4/8/12/16/24 spacing scale, equal 16px left/right edges, sentence-case copy, Geist + Geist Mono.
-- Live QPainter satellite patch & extracted vector overlay frame inside Workspace tab.
+Visual Design System:
+- Deep slate Studio Header (#0F172A) housing the live 34px TerraTrace emblem, EPSG:5253 badge,
+  and EN / TR runtime toggle.
+- Soft neutral studio canvas (#F1F4F9) with crisp white #FFFFFF 8px-radius step cards
+  bordered by 1px #DCE2EC hairlines.
+- Single cobalt action accent (#1A4BE0) for the 44px primary CTA ("Extract Buildings & Trees →"),
+  active tab bar, and focus ring; zero violet.
+- Explicit Building Shape Synthesis selector (Compact Square / Quad default, Orthogonal Multi-Wing,
+  Exact Roof Contour) + Auto-Scale Resolution checkbox covering micro-parcel to city scales.
+- Crisp 224px live satellite & vector overlay preview frame styled identically to map output.
 """
 
 import os
@@ -20,11 +23,11 @@ from qgis.PyQt.QtGui import (
     QBrush,
     QColor,
     QFont,
-    QIcon,
     QImage,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
 )
 from qgis.PyQt.QtWidgets import (
@@ -81,159 +84,200 @@ from .layer_exporter import (
 from .qt_compat import (
     ALIGN_CENTER,
     ALIGN_LEFT,
-    ALIGN_RIGHT,
     ANTIALIASING,
     DOCK_ALL,
     FRAME_NO_FRAME,
     GEOM_POLYGON,
     IMAGE_RGB888,
+    KEEP_ASPECT_RATIO,
     POLICY_EXPANDING,
     POLICY_FIXED,
     SMOOTH_PIXMAP,
-    SOLID_LINE,
+    SMOOTH_TRANSFORMATION,
     log_info,
     log_warning,
 )
-from .raster_sampler import SampledPatch, sample_raster_patch_epsg5253
+from .raster_sampler import (
+    SampledPatch,
+    resolve_adaptive_gsd,
+    sample_raster_patch_epsg5253,
+)
 
 
-TASTE_STUDIO_QSS = """
+STUDIO_QSS = """
 QDockWidget {
-    background-color: #FFFFFF;
-    color: #111111;
+    background-color: #F1F4F9;
+    color: #0F172A;
     font-family: "Geist", "Segoe UI", "Inter", system-ui, sans-serif;
     font-size: 12px;
 }
-QWidget#studioRoot, QWidget#scrollBody {
-    background-color: #FFFFFF;
-    color: #111111;
+QWidget#studioRoot {
+    background-color: #F1F4F9;
+    color: #0F172A;
+}
+QWidget#scrollBody {
+    background-color: #F1F4F9;
+    color: #0F172A;
 }
 QScrollArea {
-    background-color: #FFFFFF;
+    background-color: #F1F4F9;
     border: none;
 }
 QFrame#navHeader {
-    background-color: #FFFFFF;
-    border-bottom: 1px solid #E2E2E2;
+    background-color: #0F172A;
+    border-bottom: 1px solid #1E293B;
 }
 QLabel#brandTitle {
-    color: #111111;
+    color: #F8FAFC;
     font-size: 15px;
-    font-weight: 600;
+    font-weight: 700;
 }
 QLabel#brandSub {
-    color: #6B6B6B;
+    color: #94A3B8;
     font-size: 11px;
-    font-weight: 400;
-}
-QLabel#sectionHeading {
-    color: #111111;
-    font-size: 13px;
-    font-weight: 600;
-    padding-top: 4px;
-}
-QLabel#fieldLabel {
-    color: #6B6B6B;
-    font-size: 12px;
     font-weight: 500;
 }
-QLabel#monoMeta {
-    color: #111111;
-    background-color: #F4F4F4;
-    border: 1px solid #E2E2E2;
+QLabel#crsPillHeader {
+    background-color: #1E293B;
+    color: #38BDF8;
+    border: 1px solid #334155;
     border-radius: 4px;
-    padding: 6px 10px;
+    padding: 2px 7px;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 10px;
+    font-weight: 600;
+}
+QPushButton#langBtn {
+    background-color: #1E293B;
+    color: #F8FAFC;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#langBtn:hover {
+    background-color: #334155;
+    border-color: #475569;
+}
+QTabWidget::pane {
+    border: none;
+    border-top: 1px solid #DCE2EC;
+    background-color: #F1F4F9;
+}
+QTabBar {
+    background-color: #FFFFFF;
+}
+QTabBar::tab {
+    background-color: #FFFFFF;
+    color: #64748B;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 9px 16px;
+    min-width: 88px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QTabBar::tab:hover {
+    color: #0F172A;
+}
+QTabBar::tab:selected {
+    color: #1A4BE0;
+    border-bottom: 2px solid #1A4BE0;
+}
+QFrame#stepCard {
+    background-color: #FFFFFF;
+    border: 1px solid #DCE2EC;
+    border-radius: 8px;
+}
+QLabel#sectionHeading {
+    color: #0F172A;
+    font-size: 13px;
+    font-weight: 700;
+}
+QLabel#fieldLabel {
+    color: #475569;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#monoMeta {
+    color: #0F172A;
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 6px;
+    padding: 7px 10px;
     font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
     font-size: 11px;
 }
 QFrame#hairline {
-    background-color: #E2E2E2;
+    background-color: #E2E8F0;
     min-height: 1px;
     max-height: 1px;
     border: none;
 }
 QFrame#kpiTile {
-    background-color: #F4F4F4;
-    border: 1px solid #E2E2E2;
-    border-radius: 6px;
+    background-color: #FFFFFF;
+    border: 1px solid #DCE2EC;
+    border-radius: 8px;
 }
 QLabel#kpiLabel {
-    color: #6B6B6B;
+    color: #64748B;
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
 }
 QLabel#kpiValue {
-    color: #111111;
+    color: #0F172A;
     font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
-    font-size: 16px;
-    font-weight: 600;
-}
-QTabWidget::pane {
-    border: none;
-    border-top: 1px solid #E2E2E2;
-    background-color: #FFFFFF;
-}
-QTabBar::tab {
-    background-color: #FFFFFF;
-    color: #6B6B6B;
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 8px 16px;
-    min-width: 86px;
-    margin-right: 4px;
-    font-size: 12px;
-    font-weight: 500;
-}
-QTabBar::tab:hover {
-    color: #111111;
-}
-QTabBar::tab:selected {
-    color: #111111;
-    font-weight: 600;
-    border-bottom: 2px solid #1A4BE0;
+    font-size: 17px;
+    font-weight: 700;
 }
 QComboBox, QLineEdit, QDoubleSpinBox {
     background-color: #FFFFFF;
-    color: #111111;
-    border: 1px solid #D8D8D8;
-    border-radius: 4px;
-    padding: 5px 8px;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 5px 9px;
     min-height: 24px;
     font-size: 12px;
 }
 QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus {
     border: 1px solid #1A4BE0;
 }
+QComboBox:disabled, QDoubleSpinBox:disabled {
+    background-color: #F8FAFC;
+    color: #64748B;
+}
 QComboBox::drop-down {
     border: none;
-    width: 20px;
+    width: 22px;
 }
 QCheckBox {
-    color: #111111;
+    color: #0F172A;
     font-size: 12px;
+    font-weight: 500;
     spacing: 8px;
 }
 QPushButton {
     background-color: #FFFFFF;
-    color: #111111;
-    border: 1px solid #D8D8D8;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
     border-radius: 6px;
     padding: 6px 12px;
     min-height: 22px;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
 }
 QPushButton:hover {
-    background-color: #F4F4F4;
-    border-color: #BDBDBD;
+    background-color: #F8FAFC;
+    border-color: #94A3B8;
 }
 QPushButton:pressed {
-    background-color: #EAEAEA;
+    background-color: #E2E8F0;
 }
 QPushButton:checked {
-    background-color: #111111;
+    background-color: #0F172A;
     color: #FFFFFF;
-    border-color: #111111;
+    border-color: #0F172A;
 }
 QPushButton#primaryActionBtn {
     background-color: #1A4BE0;
@@ -242,9 +286,9 @@ QPushButton#primaryActionBtn {
     border-radius: 6px;
     min-height: 44px;
     max-height: 44px;
-    padding: 0px 20px;
+    padding: 0px 18px;
     font-size: 13px;
-    font-weight: 600;
+    font-weight: 700;
 }
 QPushButton#primaryActionBtn:hover {
     background-color: #153EC0;
@@ -253,39 +297,42 @@ QPushButton#primaryActionBtn:pressed {
     background-color: #10319B;
 }
 QPushButton#primaryActionBtn:disabled {
-    background-color: #A8B8EC;
+    background-color: #94A3B8;
     color: #FFFFFF;
 }
 QFrame#footerBar {
     background-color: #FFFFFF;
-    border-top: 1px solid #E2E2E2;
+    border-top: 1px solid #DCE2EC;
+}
+QLabel#statusLabel {
+    color: #475569;
+    font-size: 11px;
+    font-weight: 500;
 }
 QProgressBar {
-    background-color: #F4F4F4;
+    background-color: #E2E8F0;
     border: none;
-    border-radius: 2px;
-    min-height: 4px;
-    max-height: 4px;
+    border-radius: 3px;
+    min-height: 5px;
+    max-height: 5px;
     text-align: center;
 }
 QProgressBar::chunk {
     background-color: #1A4BE0;
-    border-radius: 2px;
+    border-radius: 3px;
 }
 """
 
 
 class LivePatchPreviewWidget(QWidget):
     """
-    Real-time satellite patch + EPSG:5253 building/tree vector overlay frame.
-    Enforces taste-skill House Rule 1 & 2: clean visual frame, zero caption clutter underneath,
-    never an empty unstyled ground.
+    Real-time satellite patch + EPSG:5253 building quad & tree crown overlay frame.
     """
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setMinimumHeight(216)
-        self.setMaximumHeight(236)
+        self.setMaximumHeight(240)
         self.setSizePolicy(POLICY_EXPANDING, POLICY_FIXED)
         self._qimage: Optional[QImage] = None
         self._patch_extent: Optional[QgsRectangle] = None
@@ -334,12 +381,10 @@ class LivePatchPreviewWidget(QWidget):
         clip_path.addRoundedRect(rect, 6.0, 6.0)
         painter.setClipPath(clip_path)
 
-        # Neutral surface ground (#F4F4F4)
-        painter.fillRect(rect, QColor(244, 244, 244))
+        painter.fillRect(rect, QColor(248, 250, 252))
 
         if self._qimage is None or self._patch_extent is None:
-            # Draw subtle precision architectural grid + instruction
-            grid_pen = QPen(QColor(230, 230, 230), 1.0)
+            grid_pen = QPen(QColor(226, 232, 240), 1.0)
             painter.setPen(grid_pen)
             step = 24
             for x in range(step, int(rect.width()), step):
@@ -347,13 +392,10 @@ class LivePatchPreviewWidget(QWidget):
             for y in range(step, int(rect.height()), step):
                 painter.drawLine(0, y, int(rect.width()), y)
 
-            # Small architectural preview mark in center
-            painter.setPen(QColor(107, 107, 107))
-            fnt = QFont("Geist", 9)
-            painter.setFont(fnt)
+            painter.setPen(QColor(100, 116, 139))
+            painter.setFont(QFont("Geist", 9))
             painter.drawText(rect.adjusted(16, 0, -16, 0), ALIGN_CENTER, self._hint_text)
         else:
-            # Letterbox/fit preserving true aspect ratio
             img_w = float(self._qimage.width())
             img_h = float(self._qimage.height())
             scale = min(rect.width() / max(img_w, 1.0), rect.height() / max(img_h, 1.0))
@@ -363,7 +405,7 @@ class LivePatchPreviewWidget(QWidget):
             oy = rect.top() + 0.5 * (rect.height() - draw_h)
             target_rect = QRectF(ox, oy, draw_w, draw_h)
 
-            painter.fillRect(rect, QColor(22, 24, 28))
+            painter.fillRect(rect, QColor(15, 23, 42))
             painter.drawImage(target_rect, self._qimage)
 
             ext = self._patch_extent
@@ -375,36 +417,29 @@ class LivePatchPreviewWidget(QWidget):
                 py = oy + ((ext.yMaximum() - pt_y) / eh) * draw_h
                 return QPointF(px, py)
 
-            # Draw extracted tree crowns (#15803D emerald)
-            tree_pen = QPen(QColor(21, 128, 61, 245), 1.35)
-            tree_brush = QBrush(QColor(34, 197, 94, 85))
-            painter.setPen(tree_pen)
-            painter.setBrush(tree_brush)
+            # Delineated tree crowns (#15803D emerald)
+            painter.setPen(QPen(QColor(21, 128, 61, 245), 1.3))
+            painter.setBrush(QBrush(QColor(34, 197, 94, 92)))
             for rec in self._trees:
                 self._draw_qgs_geom(painter, rec.geometry_5253, map_to_px)
 
-            # Draw extracted building footprints (#E07A5F terracotta)
-            bldg_pen = QPen(QColor(224, 122, 95, 250), 1.55)
-            bldg_brush = QBrush(QColor(224, 122, 95, 105))
-            painter.setPen(bldg_pen)
-            painter.setBrush(bldg_brush)
+            # Crisp compact building quads (#DA553E terracotta fill + #982012 miter stroke)
+            painter.setPen(QPen(QColor(152, 32, 18, 250), 1.65))
+            painter.setBrush(QBrush(QColor(218, 85, 62, 122)))
             for rec in self._buildings:
                 self._draw_qgs_geom(painter, rec.geometry_5253, map_to_px)
 
-            # Telemetry pill at top-left
-            pill_rect = QRectF(10.0, 10.0, min(rect.width() - 20.0, 290.0), 22.0)
+            pill_rect = QRectF(10.0, 10.0, min(rect.width() - 20.0, 308.0), 22.0)
             painter.setPen(Qt.PenStyle.NoPen if hasattr(Qt, "PenStyle") else 0)
-            painter.setBrush(QColor(17, 17, 17, 205))
+            painter.setBrush(QColor(15, 23, 42, 215))
             painter.drawRoundedRect(pill_rect, 4.0, 4.0)
-            painter.setPen(QColor(255, 255, 255))
-            mono = QFont("Geist Mono", 8)
-            painter.setFont(mono)
+            painter.setPen(QColor(248, 250, 252))
+            painter.setFont(QFont("Geist Mono", 8))
             painter.drawText(pill_rect.adjusted(8, 0, -8, 0), ALIGN_LEFT, self._badge_text)
 
-        # Crisp 1px #E2E2E2 frame border
         painter.setClipping(False)
         painter.setBrush(Qt.BrushStyle.NoBrush if hasattr(Qt, "BrushStyle") else 0)
-        painter.setPen(QPen(QColor(226, 226, 226), 1.0))
+        painter.setPen(QPen(QColor(220, 226, 236), 1.0))
         painter.drawRoundedRect(rect, 6.0, 6.0)
 
     @staticmethod
@@ -420,7 +455,7 @@ class LivePatchPreviewWidget(QWidget):
 
 
 class TerraTraceDockWidget(QDockWidget):
-    """Main QGIS Studio Dock Widget for TerraTrace."""
+    """Main QGIS Studio Dock Widget for TerraTrace v2.0.0."""
 
     def __init__(self, iface=None, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -433,7 +468,7 @@ class TerraTraceDockWidget(QDockWidget):
 
         self.setObjectName("TerraTraceDockWidget")
         self.setAllowedAreas(DOCK_ALL)
-        self.setStyleSheet(TASTE_STUDIO_QSS)
+        self.setStyleSheet(STUDIO_QSS)
 
         self._build_ui()
         self._wire_signals()
@@ -447,6 +482,15 @@ class TerraTraceDockWidget(QDockWidget):
         line.setFrameShape(FRAME_NO_FRAME)
         return line
 
+    @staticmethod
+    def _make_card() -> tuple:
+        card = QFrame()
+        card.setObjectName("stepCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 14)
+        lay.setSpacing(9)
+        return card, lay
+
     def _build_ui(self) -> None:
         root = QWidget()
         root.setObjectName("studioRoot")
@@ -454,29 +498,46 @@ class TerraTraceDockWidget(QDockWidget):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # 1. Fixed Top Studio Header (16px equal left/right edges, 1px bottom hairline)
+        # 1. Dark Slate Studio Header with Emblem + CRS Pill + Language Toggle
         header = QFrame()
         header.setObjectName("navHeader")
         h_lay = QHBoxLayout(header)
-        h_lay.setContentsMargins(16, 12, 16, 12)
-        h_lay.setSpacing(12)
+        h_lay.setContentsMargins(14, 11, 14, 11)
+        h_lay.setSpacing(10)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(34, 34)
+        icon_path = os.path.join(os.path.dirname(__file__), "icon.png")
+        if os.path.exists(icon_path):
+            pix = QPixmap(icon_path).scaled(34, 34, KEEP_ASPECT_RATIO, SMOOTH_TRANSFORMATION)
+            icon_lbl.setPixmap(pix)
+        h_lay.addWidget(icon_lbl)
 
         brand_col = QVBoxLayout()
-        brand_col.setSpacing(2)
+        brand_col.setSpacing(1)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
         self.lbl_brand_title = QLabel("TerraTrace")
         self.lbl_brand_title.setObjectName("brandTitle")
+        self.lbl_crs_pill = QLabel("EPSG:5253")
+        self.lbl_crs_pill.setObjectName("crsPillHeader")
+        title_row.addWidget(self.lbl_brand_title)
+        title_row.addWidget(self.lbl_crs_pill)
+        title_row.addStretch(1)
+
         self.lbl_brand_sub = QLabel()
         self.lbl_brand_sub.setObjectName("brandSub")
-        brand_col.addWidget(self.lbl_brand_title)
+        brand_col.addLayout(title_row)
         brand_col.addWidget(self.lbl_brand_sub)
         h_lay.addLayout(brand_col, 1)
 
-        self.btn_lang = QPushButton("EN / TR")
-        self.btn_lang.setMinimumWidth(82)
+        self.btn_lang = QPushButton("EN | TR")
+        self.btn_lang.setObjectName("langBtn")
+        self.btn_lang.setMinimumWidth(70)
         h_lay.addWidget(self.btn_lang)
         root_layout.addWidget(header)
 
-        # 2. Clean 3-Tab Studio Navigation
+        # 2. Studio Tabs
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         root_layout.addWidget(self.tabs, 1)
@@ -485,11 +546,11 @@ class TerraTraceDockWidget(QDockWidget):
         self._build_parameters_tab()
         self._build_telemetry_tab()
 
-        # 3. Persistent Bottom Action Bar (16px equal edges, single 44px #1A4BE0 primary button)
+        # 3. Pinned Studio Footer
         footer = QFrame()
         footer.setObjectName("footerBar")
         f_lay = QVBoxLayout(footer)
-        f_lay.setContentsMargins(16, 10, 16, 14)
+        f_lay.setContentsMargins(14, 10, 14, 14)
         f_lay.setSpacing(8)
 
         self.progress = QProgressBar()
@@ -499,7 +560,7 @@ class TerraTraceDockWidget(QDockWidget):
         f_lay.addWidget(self.progress)
 
         self.lbl_status = QLabel()
-        self.lbl_status.setObjectName("brandSub")
+        self.lbl_status.setObjectName("statusLabel")
         f_lay.addWidget(self.lbl_status)
 
         btn_row = QHBoxLayout()
@@ -514,7 +575,7 @@ class TerraTraceDockWidget(QDockWidget):
 
         root_layout.addWidget(footer)
         self.setWidget(root)
-        self.setMinimumWidth(392)
+        self.setMinimumWidth(404)
 
     def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
         scroll = QScrollArea()
@@ -529,26 +590,28 @@ class TerraTraceDockWidget(QDockWidget):
     def _build_workspace_tab(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
 
-        # Section 1: Imagery & Study Area
-        self.lbl_sec_source = QLabel()
-        self.lbl_sec_source.setObjectName("sectionHeading")
-        lay.addWidget(self.lbl_sec_source)
-
-        self.lbl_raster = QLabel()
-        self.lbl_raster.setObjectName("fieldLabel")
-        lay.addWidget(self.lbl_raster)
-
-        self.cmb_raster = QComboBox()
         min_len_policy = getattr(
             getattr(QComboBox, "SizeAdjustPolicy", QComboBox),
             "AdjustToMinimumContentsLengthWithIcon",
             2,
         )
+
+        # Card 1: Imagery & Study Area
+        card1, c1 = self._make_card()
+        self.lbl_sec_source = QLabel()
+        self.lbl_sec_source.setObjectName("sectionHeading")
+        c1.addWidget(self.lbl_sec_source)
+
+        self.lbl_raster = QLabel()
+        self.lbl_raster.setObjectName("fieldLabel")
+        c1.addWidget(self.lbl_raster)
+
+        self.cmb_raster = QComboBox()
         self.cmb_raster.setSizeAdjustPolicy(min_len_policy)
-        lay.addWidget(self.cmb_raster)
+        c1.addWidget(self.cmb_raster)
 
         ras_btn_row = QHBoxLayout()
         ras_btn_row.setSpacing(8)
@@ -556,11 +619,11 @@ class TerraTraceDockWidget(QDockWidget):
         self.btn_quick_xyz = QPushButton()
         ras_btn_row.addWidget(self.btn_refresh, 1)
         ras_btn_row.addWidget(self.btn_quick_xyz, 1)
-        lay.addLayout(ras_btn_row)
+        c1.addLayout(ras_btn_row)
 
         self.lbl_aoi_mode = QLabel()
         self.lbl_aoi_mode.setObjectName("fieldLabel")
-        lay.addWidget(self.lbl_aoi_mode)
+        c1.addWidget(self.lbl_aoi_mode)
 
         tool_grid = QGridLayout()
         tool_grid.setHorizontalSpacing(8)
@@ -575,26 +638,26 @@ class TerraTraceDockWidget(QDockWidget):
         tool_grid.addWidget(self.btn_draw_poly, 0, 1)
         tool_grid.addWidget(self.btn_use_extent, 1, 0)
         tool_grid.addWidget(self.btn_clear_aoi, 1, 1)
-        lay.addLayout(tool_grid)
+        c1.addLayout(tool_grid)
 
         self.cmb_aoi_layer = QComboBox()
         self.cmb_aoi_layer.setSizeAdjustPolicy(min_len_policy)
-        lay.addWidget(self.cmb_aoi_layer)
+        c1.addWidget(self.cmb_aoi_layer)
 
         self.chk_selected_only = QCheckBox()
-        lay.addWidget(self.chk_selected_only)
+        c1.addWidget(self.chk_selected_only)
 
         self.lbl_aoi_summary = QLabel()
         self.lbl_aoi_summary.setObjectName("monoMeta")
         self.lbl_aoi_summary.setWordWrap(True)
-        lay.addWidget(self.lbl_aoi_summary)
+        c1.addWidget(self.lbl_aoi_summary)
+        lay.addWidget(card1)
 
-        lay.addWidget(self._make_hairline())
-
-        # Section 2: Extraction Targets
+        # Card 2: Extraction Targets & Footprint Form
+        card2, c2 = self._make_card()
         self.lbl_sec_targets = QLabel()
         self.lbl_sec_targets.setObjectName("sectionHeading")
-        lay.addWidget(self.lbl_sec_targets)
+        c2.addWidget(self.lbl_sec_targets)
 
         tgt_row = QHBoxLayout()
         tgt_row.setSpacing(16)
@@ -605,10 +668,21 @@ class TerraTraceDockWidget(QDockWidget):
         tgt_row.addWidget(self.chk_buildings)
         tgt_row.addWidget(self.chk_trees)
         tgt_row.addStretch(1)
-        lay.addLayout(tgt_row)
+        c2.addLayout(tgt_row)
+
+        self.lbl_shape = QLabel()
+        self.lbl_shape.setObjectName("fieldLabel")
+        c2.addWidget(self.lbl_shape)
+
+        self.cmb_shape = QComboBox()
+        self.cmb_shape.setSizeAdjustPolicy(min_len_policy)
+        self.cmb_shape.addItem("", "compact_quad")
+        self.cmb_shape.addItem("", "orthogonal")
+        self.cmb_shape.addItem("", "contour")
+        c2.addWidget(self.cmb_shape)
 
         prof_grid = QGridLayout()
-        prof_grid.setHorizontalSpacing(12)
+        prof_grid.setHorizontalSpacing(10)
         prof_grid.setVerticalSpacing(6)
         self.lbl_mode = QLabel()
         self.lbl_mode.setObjectName("fieldLabel")
@@ -632,17 +706,22 @@ class TerraTraceDockWidget(QDockWidget):
         prof_grid.addWidget(self.spn_gsd, 1, 1)
         prof_grid.setColumnStretch(0, 2)
         prof_grid.setColumnStretch(1, 1)
-        lay.addLayout(prof_grid)
+        c2.addLayout(prof_grid)
 
-        lay.addWidget(self._make_hairline())
+        self.chk_auto_gsd = QCheckBox()
+        self.chk_auto_gsd.setChecked(True)
+        c2.addWidget(self.chk_auto_gsd)
+        lay.addWidget(card2)
 
-        # Section 3: Live Visual Patch & Vector Overlay Frame
+        # Card 3: Live Satellite & Vector Preview
+        card3, c3 = self._make_card()
         self.lbl_sec_preview = QLabel()
         self.lbl_sec_preview.setObjectName("sectionHeading")
-        lay.addWidget(self.lbl_sec_preview)
+        c3.addWidget(self.lbl_sec_preview)
 
         self.preview_widget = LivePatchPreviewWidget(self)
-        lay.addWidget(self.preview_widget)
+        c3.addWidget(self.preview_widget)
+        lay.addWidget(card3)
         lay.addStretch(1)
 
         self.tabs.addTab(self._wrap_scroll(page), "Workspace")
@@ -650,16 +729,17 @@ class TerraTraceDockWidget(QDockWidget):
     def _build_parameters_tab(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
 
-        # Building rules
+        # Card A: Building Rules
+        card_b, cb = self._make_card()
         self.lbl_sec_bldg = QLabel()
         self.lbl_sec_bldg.setObjectName("sectionHeading")
-        lay.addWidget(self.lbl_sec_bldg)
+        cb.addWidget(self.lbl_sec_bldg)
 
         b_grid = QGridLayout()
-        b_grid.setHorizontalSpacing(12)
+        b_grid.setHorizontalSpacing(10)
         b_grid.setVerticalSpacing(8)
 
         self.lbl_min_bldg = QLabel()
@@ -700,21 +780,21 @@ class TerraTraceDockWidget(QDockWidget):
         b_grid.addWidget(self.lbl_simplify, 2, 1)
         b_grid.addWidget(self.spn_mbi_thresh, 3, 0)
         b_grid.addWidget(self.spn_simplify, 3, 1)
-        lay.addLayout(b_grid)
+        cb.addLayout(b_grid)
 
         self.chk_orthogonalize = QCheckBox()
         self.chk_orthogonalize.setChecked(True)
-        lay.addWidget(self.chk_orthogonalize)
+        cb.addWidget(self.chk_orthogonalize)
+        lay.addWidget(card_b)
 
-        lay.addWidget(self._make_hairline())
-
-        # Tree crown rules
+        # Card B: Tree Crown Rules
+        card_t, ct = self._make_card()
         self.lbl_sec_tree = QLabel()
         self.lbl_sec_tree.setObjectName("sectionHeading")
-        lay.addWidget(self.lbl_sec_tree)
+        ct.addWidget(self.lbl_sec_tree)
 
         t_grid = QGridLayout()
-        t_grid.setHorizontalSpacing(12)
+        t_grid.setHorizontalSpacing(10)
         t_grid.setVerticalSpacing(8)
 
         self.lbl_veg_thresh = QLabel()
@@ -747,22 +827,22 @@ class TerraTraceDockWidget(QDockWidget):
         t_grid.addWidget(self.spn_min_crown, 1, 1)
         t_grid.addWidget(self.lbl_crown_spacing, 2, 0, 1, 2)
         t_grid.addWidget(self.spn_crown_spacing, 3, 0, 1, 2)
-        lay.addLayout(t_grid)
+        ct.addLayout(t_grid)
+        lay.addWidget(card_t)
 
-        lay.addWidget(self._make_hairline())
-
-        # Output & CRS Governance
+        # Card C: Output & CRS Governance
+        card_o, co = self._make_card()
         self.lbl_sec_output = QLabel()
         self.lbl_sec_output.setObjectName("sectionHeading")
-        lay.addWidget(self.lbl_sec_output)
+        co.addWidget(self.lbl_sec_output)
 
         self.lbl_crs_badge = QLabel()
         self.lbl_crs_badge.setObjectName("monoMeta")
-        lay.addWidget(self.lbl_crs_badge)
+        co.addWidget(self.lbl_crs_badge)
 
         self.lbl_gpkg_out = QLabel()
         self.lbl_gpkg_out.setObjectName("fieldLabel")
-        lay.addWidget(self.lbl_gpkg_out)
+        co.addWidget(self.lbl_gpkg_out)
 
         gpkg_row = QHBoxLayout()
         gpkg_row.setSpacing(8)
@@ -771,11 +851,12 @@ class TerraTraceDockWidget(QDockWidget):
         self.btn_browse_gpkg = QPushButton()
         gpkg_row.addWidget(self.txt_gpkg, 1)
         gpkg_row.addWidget(self.btn_browse_gpkg)
-        lay.addLayout(gpkg_row)
+        co.addLayout(gpkg_row)
 
         self.chk_add_to_map = QCheckBox()
         self.chk_add_to_map.setChecked(True)
-        lay.addWidget(self.chk_add_to_map)
+        co.addWidget(self.chk_add_to_map)
+        lay.addWidget(card_o)
         lay.addStretch(1)
 
         self.tabs.addTab(self._wrap_scroll(page), "Parameters")
@@ -797,8 +878,8 @@ class TerraTraceDockWidget(QDockWidget):
     def _build_telemetry_tab(self) -> None:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
 
         self.lbl_sec_kpi = QLabel()
         self.lbl_sec_kpi.setObjectName("sectionHeading")
@@ -826,6 +907,7 @@ class TerraTraceDockWidget(QDockWidget):
         lay.addWidget(self._make_hairline())
 
         self.btn_export_html = QPushButton()
+        self.btn_export_html.setMinimumHeight(38)
         lay.addWidget(self.btn_export_html)
         lay.addStretch(1)
 
@@ -841,6 +923,7 @@ class TerraTraceDockWidget(QDockWidget):
         self.btn_clear_aoi.clicked.connect(self.clear_aoi)
         self.cmb_aoi_layer.currentIndexChanged.connect(self._on_vector_aoi_changed)
         self.chk_selected_only.toggled.connect(self._on_vector_aoi_changed)
+        self.chk_auto_gsd.toggled.connect(self._on_auto_gsd_toggled)
         self.btn_browse_gpkg.clicked.connect(self._browse_gpkg)
         self.btn_preview.clicked.connect(self.run_live_preview)
         self.btn_extract.clicked.connect(self.run_full_extraction)
@@ -850,6 +933,19 @@ class TerraTraceDockWidget(QDockWidget):
         if proj is not None:
             proj.layersAdded.connect(self._on_project_layers_changed)
             proj.layersRemoved.connect(self._on_project_layers_changed)
+
+    def _on_auto_gsd_toggled(self, checked: bool) -> None:
+        self.spn_gsd.setEnabled(not checked)
+        if not self.current_aoi_5253.isEmpty():
+            eff = resolve_adaptive_gsd(
+                self.current_aoi_5253.boundingBox(),
+                float(self.spn_gsd.value()),
+                auto_scale=checked,
+            )
+            if checked:
+                self.spn_gsd.blockSignals(True)
+                self.spn_gsd.setValue(eff)
+                self.spn_gsd.blockSignals(False)
 
     def _on_project_layers_changed(self, *_args) -> None:
         try:
@@ -900,11 +996,18 @@ class TerraTraceDockWidget(QDockWidget):
         self.lbl_sec_targets.setText(tr("sec_targets"))
         self.chk_buildings.setText(tr("chk_buildings"))
         self.chk_trees.setText(tr("chk_trees"))
+        self.lbl_shape.setText(tr("lbl_shape"))
+        self.cmb_shape.setItemText(0, tr("shape_compact"))
+        self.cmb_shape.setItemText(1, tr("shape_ortho"))
+        self.cmb_shape.setItemText(2, tr("shape_contour"))
+
         self.lbl_mode.setText(tr("lbl_mode"))
         self.cmb_mode.setItemText(0, tr("mode_auto"))
         self.cmb_mode.setItemText(1, tr("mode_urban_dense"))
         self.cmb_mode.setItemText(2, tr("mode_suburban"))
+        self.chk_auto_gsd.setText(tr("chk_auto_gsd"))
         self.lbl_gsd.setText(tr("lbl_gsd"))
+        self.spn_gsd.setEnabled(not self.chk_auto_gsd.isChecked())
 
         self.lbl_sec_preview.setText(tr("sec_preview"))
         self.preview_widget.set_hint_text(tr("preview_hint"))
@@ -981,7 +1084,6 @@ class TerraTraceDockWidget(QDockWidget):
         return lyr if isinstance(lyr, QgsRasterLayer) and lyr.isValid() else None
 
     def add_esri_satellite_xyz(self) -> Optional[QgsRasterLayer]:
-        """Add ArcGIS World Imagery XYZ tile layer to the current QGIS project."""
         uri = (
             "type=xyz&url=https://server.arcgisonline.com/ArcGIS/rest/services/"
             "World_Imagery/MapServer/tile/%7Bz%7D/%7By%7D/%7Bx%7D&zmax=19&zmin=0"
@@ -1064,9 +1166,19 @@ class TerraTraceDockWidget(QDockWidget):
             return
         area_m2 = geom_5253.area()
         bb = geom_5253.boundingBox()
+        eff_gsd = resolve_adaptive_gsd(
+            bb,
+            float(self.spn_gsd.value()),
+            auto_scale=self.chk_auto_gsd.isChecked(),
+        )
+        if self.chk_auto_gsd.isChecked():
+            self.spn_gsd.blockSignals(True)
+            self.spn_gsd.setValue(eff_gsd)
+            self.spn_gsd.blockSignals(False)
+
+        area_str = f"{area_m2 / 10000.0:,.2f} ha" if area_m2 >= 20000.0 else f"{area_m2:,.1f} m²"
         self.lbl_aoi_summary.setText(
-            f"{MANDATORY_CRS_AUTHID} · {source_label} · {area_m2:,.1f} m² "
-            f"[{bb.xMinimum():.0f}, {bb.yMinimum():.0f} → {bb.xMaximum():.0f}, {bb.yMaximum():.0f}]"
+            f"{MANDATORY_CRS_AUTHID} · {source_label} · {area_str} · {eff_gsd:.2f} m/px"
         )
 
     def clear_aoi(self) -> None:
@@ -1084,6 +1196,8 @@ class TerraTraceDockWidget(QDockWidget):
             extract_buildings=self.chk_buildings.isChecked(),
             extract_trees=self.chk_trees.isChecked(),
             profile_mode=str(self.cmb_mode.currentData() or "auto"),
+            footprint_mode=str(self.cmb_shape.currentData() or "compact_quad"),
+            auto_scale_gsd=self.chk_auto_gsd.isChecked(),
             gsd_m=float(self.spn_gsd.value()),
             min_bldg_area_m2=float(self.spn_min_bldg.value()),
             max_bldg_area_m2=float(self.spn_max_bldg.value()),
@@ -1113,7 +1227,8 @@ class TerraTraceDockWidget(QDockWidget):
         if raster is None:
             return
         bb = self.current_aoi_5253.boundingBox()
-        preview_gsd = max(float(self.spn_gsd.value()), max(bb.width(), bb.height()) / 640.0)
+        eff_gsd = resolve_adaptive_gsd(bb, float(self.spn_gsd.value()), self.chk_auto_gsd.isChecked())
+        preview_gsd = max(eff_gsd, max(bb.width(), bb.height()) / 640.0)
         patch = sample_raster_patch_epsg5253(
             raster_layer=raster,
             window_5253=bb,
@@ -1180,7 +1295,7 @@ class TerraTraceDockWidget(QDockWidget):
                     proj.addMapLayer(bldg_lyr)
 
             self.lbl_status.setText(
-                f"Done · {len(result.buildings)} buildings, {len(result.trees)} trees · {MANDATORY_CRS_AUTHID}"
+                f"Done · {len(result.buildings)} buildings, {len(result.trees)} trees · {result.sampled_gsd_m:.2f} m/px · {MANDATORY_CRS_AUTHID}"
             )
             return result
         finally:

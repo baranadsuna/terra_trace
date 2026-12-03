@@ -113,6 +113,46 @@ def rasterize_aoi_mask_epsg5253(
     return mask
 
 
+def resolve_adaptive_gsd(
+    aoi_extent_5253: QgsRectangle,
+    requested_gsd: float,
+    auto_scale: bool = True,
+    max_tile_px: int = 1600,
+) -> float:
+    """
+    Resolve an effective planar GSD (m/px) across micro-parcel, neighborhood,
+    district, and city scales so extraction remains fast and reliable at any zoom level.
+    """
+    req = max(float(requested_gsd), 0.05)
+    max_span = max(float(aoi_extent_5253.width()), float(aoi_extent_5253.height()), 1.0)
+
+    if auto_scale:
+        if max_span <= 80.0:
+            # Micro-parcel (e.g. single house 10-80 m): sample densely so roof/crown detail is crisp
+            eff = min(req, max(0.12, max_span / 320.0))
+        elif max_span <= 900.0:
+            # Urban block / neighborhood
+            eff = min(max(req, 0.20), 0.40)
+        else:
+            # District / city scale: cap chunk grid to ~3x3 (4200 px span) up to 2.0 m/px
+            min_gsd_for_cap = max_span / 4200.0
+            eff = max(req, min(2.00, min_gsd_for_cap))
+            # For huge regional extents (> 9.6 km), ensure chunk count stays <= 25
+            if (max_span / eff) > (max_tile_px * 5.0):
+                eff = max_span / (max_tile_px * 4.8)
+        return round(float(eff), 3)
+
+    # Even in manual mode, prevent OOM / extreme chunk counts (> 25 tiles)
+    max_span_px = max_span / req
+    if max_span_px > max_tile_px * 5.0:
+        safe_gsd = max_span / (max_tile_px * 4.8)
+        log_info(
+            f"Raised manual GSD from {req:.2f} to {safe_gsd:.2f} m/px to cap tile grid <= 25 chunks."
+        )
+        return round(float(safe_gsd), 3)
+    return round(float(req), 3)
+
+
 def iter_chunk_extents_epsg5253(
     full_extent_5253: QgsRectangle,
     gsd_m: float,
@@ -330,13 +370,13 @@ def sample_raster_patch_epsg5253(
         raise ValueError("Invalid QgsRasterLayer passed to sample_raster_patch_epsg5253.")
 
     gsd_m = max(float(gsd_m), 0.05)
-    width = max(16, int(round(window_5253.width() / gsd_m)))
-    height = max(16, int(round(window_5253.height() / gsd_m)))
+    width = max(64, int(round(window_5253.width() / gsd_m)))
+    height = max(64, int(round(window_5253.height() / gsd_m)))
 
     if width > max_dim or height > max_dim:
         scale = max(width / float(max_dim), height / float(max_dim))
-        width = max(16, int(round(width / scale)))
-        height = max(16, int(round(height / scale)))
+        width = max(64, int(round(width / scale)))
+        height = max(64, int(round(height / scale)))
         log_info(
             f"Clamped window raster dimensions to {width}x{height} px for 16 GB RAM protection."
         )

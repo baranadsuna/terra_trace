@@ -74,12 +74,13 @@ def build_buildings_vector_layer(
         pr.addFeatures(feats)
     lyr.updateExtents()
 
-    # Architectural terracotta fill + dark slate hairline stroke
+    # Crisp compact terracotta fill + deep brick hairline miter stroke
     sym = QgsFillSymbol.createSimple({
-        "color": "224,122,95,120",
-        "outline_color": "155,44,28,235",
-        "outline_width": "0.42",
+        "color": "218,85,62,118",
+        "outline_color": "152,32,18,245",
+        "outline_width": "0.46",
         "outline_width_unit": "MM",
+        "joinstyle": "miter",
     })
     lyr.setRenderer(QgsSingleSymbolRenderer(sym))
     return lyr

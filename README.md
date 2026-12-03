@@ -1,4 +1,4 @@
-# TerraTrace: Satellite Building & Canopy Extractor (`v1.0.1`)
+# TerraTrace: Satellite Building & Canopy Extractor (`v2.0.0`)
 
 Clean-room QGIS 3 & QGIS 4 (`Qt5` & `Qt6`) plugin for automated building footprint orthogonalization and individual tree crown delineation from local GeoTIFF orthophotos or live XYZ/WMS satellite imagery inside interactive canvas study areas.
 
