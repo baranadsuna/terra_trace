@@ -1,11 +1,12 @@
-# TerraTrace: Satellite Building & Canopy Extractor (`v2.0.0`)
+# TerraTrace: AI Satellite Building & Canopy Extractor (`v3.0.0`)
 
-Clean-room QGIS 3 & QGIS 4 (`Qt5` & `Qt6`) plugin for automated building footprint orthogonalization and individual tree crown delineation from local GeoTIFF orthophotos or live XYZ/WMS satellite imagery inside interactive canvas study areas.
+Clean-room QGIS 3 & QGIS 4 (`Qt5` & `Qt6`) plugin for automated Deep Learning ONNX building footprint extraction and individual tree crown delineation from local GeoTIFF orthophotos or live XYZ/WMS satellite imagery inside interactive canvas study areas.
 
 ## Key Capabilities
+- **Pre-Trained Deep Learning ONNX Building Engine (Default)**: Runs **HOTOSM fAIr DINOv3-S/16 + UPerNet** (`hotosm/dinov3s-buildings`, CC-BY-4.0) via lightweight CPU multi-thread `onnxruntime` (zero PyTorch required) with 3-class interior/boundary/background softmax inference and **boundary-carved instance separation** to delineate individual residential and commercial buildings cleanly without street, car, or shadow bleed. Also includes **GeoBase U-Net Fast (30 MB)** and **Offline Spectral OBIA (MBI + shadow-backed roof recovery)** fallback.
+- **Smart Architectural Regularization**: Rectangular and square blocks ($\mathcal{R} \ge 0.72$) snap cleanly to area-conserving 4-corner oriented rectangles aligned to true OBB / urban grid azimuths, while L-shaped, U-shaped, and curved corner blocks retain their authentic architectural geometry. Strict `Compact Square / Quad`, `Orthogonal Multi-Wing`, and `Exact Roof Contour` modes remain selectable.
+- **Multi-Scale Reliability (Micro Parcel to City Scale)**: Automatic 90 m spatial context padding on small single-building parcels so neural networks preserve neighborhood street context, paired with adaptive GSD scaling and 1024–2048 px memory-bounded chunking for 16 GB RAM workstations.
+- **Individual Tree Crown Delineation**: True NDVI (Tucker 1979) on 4-band NIR imagery or RGB ExG + VARI fusion (Woebbecke et al. 1995; Gitelson et al. 2002) + Euclidean Distance Transform apex detection + Immersion Watershed crown splitting (Vincent & Soille 1991).
 - **4 Study Area Selection Modes**: Interactive canvas rectangle (`Draw box`), multi-vertex canvas polygon (`Draw polygon`), current canvas view, or any loaded polygon vector layer (with selected-features filter).
-- **Dual-Path EPSG:5253 Raster Sampler**: Windowed multi-band GDAL Warp for local GeoTIFF/JP2 datasets (preserving 4-band NIR when present) + offscreen PyQGIS map rendering for live XYZ/WMS/WMTS satellite tile layers, strictly capped for 16 GB RAM safety.
-- **OBIA Building Footprint Extraction**: Multiscale Morphological Building Index (MBI, Huang & Zhang 2011) + terracotta/concrete roof chromaticity + shadow-adjacency verification + 90-degree architectural corner orthogonalization.
-- **Individual Tree Crown Delineation**: True NDVI (Tucker 1979) or RGB ExG + VARI fusion (Woebbecke et al. 1995; Gitelson et al. 2002) + Euclidean Distance Transform apex detection + Immersion Watershed crown splitting (Vincent & Soille 1991).
 - **Mandatory Planar CRS**: All thresholds, output memory layers, and exported `.gpkg` tables are strictly computed and stored in **EPSG:5253 (TUREF / TM30)**.
-- **Taste-System Studio UI**: Built with `design-taste-frontend` (`tasteskill 2.5.1`) neutral studio tokens (`#FFFFFF`, `#F4F4F4`, `#111111` ink, single `#1A4BE0` cobalt CTA, Geist typography, live `QPainter` patch & vector preview).
+- **Card-Structured Studio UI**: Deep slate header with singular TerraTrace emblem, live AI cache status badge, `EN | TR` bilingual toggle, and real-time `QPainter` satellite + vector overlay preview.

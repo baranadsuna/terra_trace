@@ -33,6 +33,13 @@ from qgis.core import (
     QgsRectangle,
 )
 
+from .onnx_building_engine import (
+    AI_MODEL_CATALOG,
+    infer_building_maps,
+    is_model_cached,
+    is_onnxruntime_available,
+)
+from .qt_compat import log_info, log_warning
 from .raster_sampler import (
     MANDATORY_CRS_AUTHID,
     MANDATORY_EPSG_INT,
@@ -50,18 +57,19 @@ class ExtractionParameters:
 
     extract_buildings: bool = True
     extract_trees: bool = True
-    profile_mode: str = "auto"           # "auto" | "urban_dense" | "suburban"
-    footprint_mode: str = "compact_quad" # "compact_quad" | "orthogonal" | "contour"
+    engine_mode: str = "ai_dinov3"              # "ai_dinov3" | "ai_unet" | "obia_fast"
+    profile_mode: str = "auto"                  # "auto" | "urban_dense" | "suburban"
+    footprint_mode: str = "smart_architectural" # "smart_architectural" | "compact_quad" | "orthogonal" | "contour"
     auto_scale_gsd: bool = True
-    gsd_m: float = 0.30
+    gsd_m: float = 0.35
     # Building parameters
-    min_bldg_area_m2: float = 18.0
-    max_bldg_area_m2: float = 25000.0
-    roof_sensitivity: float = 0.52       # [0.10, 0.90] higher -> detects subtler roofs
+    min_bldg_area_m2: float = 22.0
+    max_bldg_area_m2: float = 35000.0
+    roof_sensitivity: float = 0.52              # [0.10, 0.90] higher -> detects subtler roofs
     orthogonalize: bool = True
     simplify_tol_m: float = 0.35
     # Tree parameters
-    veg_sensitivity: float = 0.52        # [0.10, 0.90] higher -> detects sparser canopy
+    veg_sensitivity: float = 0.52               # [0.10, 0.90] higher -> detects sparser canopy
     min_crown_area_m2: float = 3.5
     crown_spacing_m: float = 3.2
 
@@ -97,7 +105,8 @@ class ExtractionSynthesisResult:
     green_to_built_ratio: float = 0.0
     open_pervious_ratio: float = 0.0
     used_nir: bool = False
-    sampled_gsd_m: float = 0.30
+    used_ai_engine: str = "ai_dinov3"
+    sampled_gsd_m: float = 0.35
     crs_authid: str = MANDATORY_CRS_AUTHID
     preview_patch: Optional[SampledPatch] = None
 
@@ -791,6 +800,7 @@ def fit_compact_building_quad(
     grid_angle: float,
     grid_strength: float,
     params: ExtractionParameters,
+    ai_precision: bool = False,
 ) -> Optional[Tuple[QgsGeometry, float, float]]:
     """
     Synthesize a crisp, compact 4-corner rectangular/square architectural footprint
@@ -798,16 +808,33 @@ def fit_compact_building_quad(
     Returns (quad_geom_5253, rectangularity=1.0, theta_deg) or None if rejected.
     """
     obb_res = raw_geom.orientedMinimumBoundingBox()
+    obb_geom = obb_res[0]
     obb_area = max(float(obb_res[1] or raw_geom.area()), 1e-6)
-    obb_angle = float(obb_res[2] or 0.0)
+    obb_angle_cw = float(obb_res[2] or 0.0)
     obb_w = float(obb_res[3] or 1.0)
     obb_h = float(obb_res[4] or 1.0)
     raw_rect = raw_geom.area() / obb_area
     aspect = max(obb_w, obb_h) / max(min(obb_w, obb_h), 0.1)
 
-    # Lock to neighborhood grid azimuth when compatible or near-square
-    theta = obb_angle
-    if grid_strength >= 0.12 and (_angular_diff_mod90(obb_angle, grid_angle) <= 24.0 or aspect < 1.38):
+    # Extract true CCW-from-East unit edge orientation directly from obb_geom
+    # (QgsGeometry.orientedMinimumBoundingBox returns clockwise-from-North angle,
+    # whereas grid_angle is CCW-from-East mod 90 deg).
+    theta_ccw = (90.0 - obb_angle_cw) % 90.0
+    if obb_geom is not None and not obb_geom.isEmpty():
+        obb_poly = obb_geom.asPolygon()
+        if obb_poly and len(obb_poly[0]) >= 3:
+            p0, p1 = obb_poly[0][0], obb_poly[0][1]
+            ex, ey = float(p1.x() - p0.x()), float(p1.y() - p0.y())
+            if math.hypot(ex, ey) > 1e-6:
+                theta_ccw = math.degrees(math.atan2(ey, ex)) % 90.0
+
+    # Lock to neighborhood grid azimuth only when tightly compatible
+    theta = theta_ccw
+    snap_deg = 10.0 if ai_precision else 20.0
+    if grid_strength >= 0.14 and (
+        _angular_diff_mod90(theta_ccw, grid_angle) <= snap_deg
+        or (not ai_precision and aspect < 1.32)
+    ):
         theta = grid_angle
 
     sub = labels[obj_slice] == lbl
@@ -832,31 +859,35 @@ def fit_compact_building_quad(
     u = dx * ux + dy * uy
     v = dx * vx + dy * vy
 
-    # Robust 3.5% - 96.5% quantile bounds reject noisy perimeter tendrils while preserving roof span
-    u_lo, u_hi = np.percentile(u, [3.5, 96.5])
-    v_lo, v_hi = np.percentile(v, [3.5, 96.5])
+    q_lo, q_hi = (2.0, 98.0) if ai_precision else (3.5, 96.5)
+    q_span = (q_hi - q_lo) / 100.0
+    u_lo, u_hi = np.percentile(u, [q_lo, q_hi])
+    v_lo, v_hi = np.percentile(v, [q_lo, q_hi])
     gsd = max(0.5 * (patch.gsd_x + patch.gsd_y), 0.05)
 
     u_mid = 0.5 * (u_lo + u_hi)
     v_mid = 0.5 * (v_lo + v_hi)
-    half_u = 0.5 * (u_hi - u_lo) * (1.0 / 0.93) + 0.45 * gsd
-    half_v = 0.5 * (v_hi - v_lo) * (1.0 / 0.93) + 0.45 * gsd
+    pad_edge = 0.25 * gsd if ai_precision else 0.45 * gsd
+    half_u = 0.5 * (u_hi - u_lo) * (1.0 / q_span) + pad_edge
+    half_v = 0.5 * (v_hi - v_lo) * (1.0 / q_span) + pad_edge
 
-    min_side = max(4.2, math.sqrt(max(params.min_bldg_area_m2, 10.0) * 0.60))
+    min_side = max(3.6 if ai_precision else 4.2, math.sqrt(max(params.min_bldg_area_m2, 10.0) * 0.58))
     half_u = max(half_u, 0.5 * min_side)
     half_v = max(half_v, 0.5 * min_side)
 
-    # Prevent irregular shadow/ledge tails from inflating quad area beyond actual roof footprint
+    # Conserve footprint area cleanly without over-inflating onto streets or alleys
     raw_box_area = 4.0 * half_u * half_v
-    if raw_rect < 0.72 and raw_box_area > raw_geom.area() * 1.24:
-        shrink = math.sqrt((raw_geom.area() * 1.15) / max(raw_box_area, 1e-6))
+    max_inflate = 1.04 if ai_precision else 1.24
+    if raw_box_area > raw_geom.area() * max_inflate:
+        target_ratio = 1.01 if ai_precision else 1.15
+        shrink = math.sqrt((raw_geom.area() * target_ratio) / max(raw_box_area, 1e-6))
         half_u = max(0.5 * min_side, half_u * shrink)
         half_v = max(0.5 * min_side, half_v * shrink)
 
     width_m = 2.0 * half_u
     height_m = 2.0 * half_v
     quad_aspect = max(width_m, height_m) / max(min(width_m, height_m), 0.1)
-    if quad_aspect > 3.8 and raw_rect < 0.42:
+    if not ai_precision and quad_aspect > 3.8 and raw_rect < 0.42:
         return None
 
     corners_uv = [
@@ -1006,7 +1037,9 @@ def _extract_buildings_from_patch(
         if raw_rect < 0.22:
             continue
 
-        if params.footprint_mode == "compact_quad":
+        if params.footprint_mode == "compact_quad" or (
+            params.footprint_mode == "smart_architectural" and raw_rect >= 0.72
+        ):
             sl = obj_slices[lbl - 1] if 0 <= (lbl - 1) < len(obj_slices) else None
             if sl is None:
                 continue
@@ -1055,10 +1088,215 @@ def _extract_buildings_from_patch(
         )
         next_id += 1
 
-    if params.footprint_mode == "compact_quad":
+    if params.footprint_mode in ("compact_quad", "smart_architectural"):
         records = _resolve_quad_overlaps(records)
 
     return records
+
+
+def _extract_buildings_from_ai_patch(
+    patch: SampledPatch,
+    veg_index: np.ndarray,
+    params: ExtractionParameters,
+    aoi_geom_5253: Optional[QgsGeometry] = None,
+    start_id: int = 1,
+    progress_cb=None,
+) -> Tuple[List[ExtractedFeatureRecord], str]:
+    """
+    Deep-learning ONNX building footprint segmentation (HOTOSM DINOv3-S/16 + UPerNet
+    or GeoBase U-Net) with boundary-carved instance separation and Smart Architectural
+    regularization in EPSG:5253. Automatically falls back to OBIA if onnxruntime is missing.
+    Returns (records, actual_engine_used).
+    """
+    model_id = params.engine_mode if params.engine_mode in AI_MODEL_CATALOG else "ai_dinov3"
+    if not is_onnxruntime_available():
+        log_warning("onnxruntime is not installed in QGIS Python; falling back to spectral OBIA engine.")
+        return _extract_buildings_from_patch(patch, veg_index, params, start_id=start_id), "obia_fast"
+
+    try:
+        prob_bldg, prob_edge = infer_building_maps(
+            patch.rgb,
+            model_id=model_id,
+            progress_cb=progress_cb,
+        )
+    except Exception as exc:
+        log_warning(f"ONNX AI inference failed ({exc}); falling back to spectral OBIA engine.")
+        return _extract_buildings_from_patch(patch, veg_index, params, start_id=start_id), "obia_fast"
+
+    spec = AI_MODEL_CATALOG[model_id]
+    base_t = float(spec["default_thresh"])
+    sens_shift = (0.52 - float(params.roof_sensitivity)) * 0.42
+    thresh = float(np.clip(base_t + sens_shift, 0.20, 0.78))
+
+    gsd = max(0.5 * (patch.gsd_x + patch.gsd_y), 0.05)
+    px_area = patch.gsd_x * patch.gsd_y
+    grid_angle, grid_strength = estimate_urban_grid_angle(patch, veg_index)
+
+    # Strict foreground mask inside AOI, suppressing pure tree canopy false bleed
+    fg = (prob_bldg >= thresh) & patch.aoi_mask & (veg_index < 0.58)
+    fg = ndi.binary_fill_holes(fg) & patch.aoi_mask
+    if not np.any(fg):
+        return [], model_id
+
+    has_boundary = bool(spec.get("multi_channel_boundary", False)) and float(prob_edge.max()) > 0.02
+
+    if has_boundary:
+        # HOTOSM DINOv3 boundary-carved instance separation:
+        # ch1 (prob_edge) highlights perimeter seams between adjacent/touching apartments.
+        # Carve seams decisively so tightly spaced Turkish row apartments split cleanly.
+        core_score = np.clip(prob_bldg - 3.60 * prob_edge, 0.0, 1.0)
+        edt_m = ndi.distance_transform_edt(fg) * gsd
+        max_edt = max(float(edt_m.max()), 1.0)
+        elev = (0.76 * core_score + 0.24 * np.clip(edt_m / max_edt, 0.0, 1.0)) * fg
+
+        seed_t = float(np.clip(thresh + 0.16, 0.56, 0.80))
+        seed_mask = fg & (core_score >= seed_t) & (prob_edge < 0.095)
+        if gsd < 0.55:
+            seed_mask = ndi.binary_opening(seed_mask, structure=np.ones((2, 2), dtype=bool))
+
+        raw_markers, n_raw = ndi.label(seed_mask)
+        min_seed_px = max(3, int(round(params.min_bldg_area_m2 * 0.16 / max(px_area, 1e-6))))
+        if n_raw > 0:
+            s_cnt = np.bincount(raw_markers.ravel())
+            s_keep = s_cnt >= min_seed_px
+            s_keep[0] = False
+            seed_mask = s_keep[raw_markers]
+            markers, n_seeds = ndi.label(seed_mask)
+        else:
+            markers = np.zeros_like(fg, dtype=np.int32)
+            n_seeds = 0
+
+        if n_seeds > 0:
+            # Exclude very high boundary seam walls during initial flood so seeds stay isolated
+            labels = markers.astype(np.int32).copy()
+            for lv in np.linspace(0.95, 0.0, 24):
+                subm = fg & (elev >= float(lv))
+                unlab = subm & (labels == 0)
+                if np.any(unlab) and np.any(labels > 0):
+                    idx = ndi.distance_transform_edt(
+                        labels == 0, return_distances=False, return_indices=True
+                    )
+                    nearest = labels[idx[0], idx[1]]
+                    cc, _ = ndi.label(subm)
+                    s_cc = np.unique(cc[labels > 0])
+                    valid_f = unlab & np.isin(cc, s_cc)
+                    labels[valid_f] = nearest[valid_f]
+
+            # Recover valid smaller unseeded buildings whose peak was between thresh and seed_t
+            unseeded = fg & (labels == 0)
+            if np.any(unseeded):
+                ex_lbl, n_ex = ndi.label(unseeded)
+                if n_ex > 0:
+                    labels = np.where(ex_lbl > 0, ex_lbl + int(labels.max()), labels).astype(np.int32)
+        else:
+            labels, _ = ndi.label(fg)
+    else:
+        labels = _split_touching_roof_blobs(fg, prob_bldg, thresh, gsd, params.min_bldg_area_m2)
+
+    if int(labels.max()) == 0:
+        return [], model_id
+
+    min_px = max(2, int(math.floor(params.min_bldg_area_m2 * 0.50 / max(px_area, 1e-6))))
+    counts = np.bincount(labels.ravel())
+    keep_lut = counts >= min_px
+    keep_lut[0] = False
+    labels = np.where(keep_lut[labels], labels, 0).astype(np.int32)
+
+    raw_polys = _polygonize_label_array(labels, patch.geotransform)
+    if not raw_polys:
+        return [], model_id
+
+    obj_slices = ndi.find_objects(labels)
+    present_lbls = [lbl for lbl, _ in raw_polys]
+    mean_probs = ndi.mean(prob_bldg, labels=labels, index=present_lbls)
+
+    records: List[ExtractedFeatureRecord] = []
+    next_id = start_id
+
+    for (lbl, raw_geom), mean_p in zip(raw_polys, mean_probs):
+        area_raw = raw_geom.area()
+        if area_raw < params.min_bldg_area_m2 * 0.72 or area_raw > params.max_bldg_area_m2:
+            continue
+
+        obb_res = raw_geom.orientedMinimumBoundingBox()
+        obb_area = max(float(obb_res[1] or area_raw), 1e-6)
+        raw_rect = min(1.0, area_raw / obb_area)
+
+        sl = obj_slices[lbl - 1] if 0 <= (lbl - 1) < len(obj_slices) else None
+
+        if params.footprint_mode == "compact_quad":
+            if sl is None:
+                continue
+            fitted = fit_compact_building_quad(
+                labels, lbl, sl, raw_geom, patch, grid_angle, grid_strength, params, ai_precision=True
+            )
+            if fitted is None:
+                continue
+            reg_geom, rect_score, angle_deg = fitted
+        elif params.footprint_mode == "smart_architectural":
+            # Crisp 4-corner rectangle for rectangular apartments; clean architectural form for L/U/curved blocks
+            if raw_rect >= 0.72 and sl is not None:
+                fitted = fit_compact_building_quad(
+                    labels, lbl, sl, raw_geom, patch, grid_angle, grid_strength, params, ai_precision=True
+                )
+                if fitted is not None:
+                    reg_geom, rect_score, angle_deg = fitted
+                else:
+                    reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                        raw_geom, simplify_tol_m=max(0.28, params.simplify_tol_m), orthogonalize=True
+                    )
+            else:
+                reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                    raw_geom,
+                    simplify_tol_m=max(0.28, params.simplify_tol_m),
+                    orthogonalize=params.orthogonalize,
+                )
+        elif params.footprint_mode == "contour":
+            reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                raw_geom, simplify_tol_m=max(0.22, params.simplify_tol_m * 0.8), orthogonalize=False
+            )
+        else:
+            reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                raw_geom, simplify_tol_m=max(0.28, params.simplify_tol_m), orthogonalize=params.orthogonalize
+            )
+
+        if aoi_geom_5253 is not None and not aoi_geom_5253.isEmpty():
+            cent = reg_geom.centroid()
+            if not aoi_geom_5253.contains(cent):
+                inter = reg_geom.intersection(aoi_geom_5253)
+                if inter is None or inter.isEmpty() or (inter.area() / max(reg_geom.area(), 1e-6)) < 0.45:
+                    continue
+
+        final_area = reg_geom.area()
+        if final_area < params.min_bldg_area_m2 or final_area > params.max_bldg_area_m2:
+            continue
+
+        perim = max(reg_geom.length(), 1e-6)
+        compactness = min(1.0, (4.0 * math.pi * final_area) / (perim * perim))
+        p_val = float(mean_p) if np.isfinite(mean_p) else 0.75
+        conf = float(np.clip(0.75 * p_val + 0.25 * rect_score, 0.30, 0.99))
+
+        records.append(
+            ExtractedFeatureRecord(
+                feature_id=next_id,
+                feature_class="building",
+                geometry_5253=reg_geom,
+                area_m2=round(final_area, 2),
+                perimeter_m=round(perim, 2),
+                compactness=round(compactness, 4),
+                rectangularity=round(rect_score, 4),
+                orientation_deg=round(angle_deg, 2),
+                spectral_score=round(p_val, 4),
+                confidence=round(conf, 3),
+                crown_diam_m=0.0,
+            )
+        )
+        next_id += 1
+
+    if params.footprint_mode in ("compact_quad", "smart_architectural"):
+        records = _resolve_quad_overlaps(records)
+
+    return records, model_id
 
 
 def _extract_trees_from_patch(
@@ -1249,30 +1487,68 @@ def run_extraction_pipeline(
 
     aoi_area_m2 = float(aoi_geom_5253.area())
     bbox = aoi_geom_5253.boundingBox()
-    pad_m = 2.5
-    padded_ext = QgsRectangle(
-        bbox.xMinimum() - pad_m,
-        bbox.yMinimum() - pad_m,
-        bbox.xMaximum() + pad_m,
-        bbox.yMaximum() + pad_m,
+    use_ai = (
+        params.extract_buildings
+        and getattr(params, "engine_mode", "ai_dinov3") in AI_MODEL_CATALOG
+        and is_onnxruntime_available()
     )
 
-    effective_gsd = resolve_adaptive_gsd(
-        bbox,
-        params.gsd_m,
-        auto_scale=getattr(params, "auto_scale_gsd", True),
-        max_tile_px=1600,
+    if use_ai:
+        # Neural models (DINOv3 / U-Net) require ~90m spatial context on micro-parcels
+        # and perform best around 0.30-0.55 m/px (capped smoothly for macro districts).
+        pad_x = max(6.0, 0.5 * max(0.0, 90.0 - bbox.width()))
+        pad_y = max(6.0, 0.5 * max(0.0, 90.0 - bbox.height()))
+        padded_ext = QgsRectangle(
+            bbox.xMinimum() - pad_x,
+            bbox.yMinimum() - pad_y,
+            bbox.xMaximum() + pad_x,
+            bbox.yMaximum() + pad_y,
+        )
+        max_span = max(bbox.width(), bbox.height(), 1.0)
+        if getattr(params, "auto_scale_gsd", True):
+            if max_span <= 450.0:
+                effective_gsd = 0.35
+            elif max_span <= 1100.0:
+                effective_gsd = 0.45
+            else:
+                effective_gsd = round(min(1.10, max(0.50, max_span / 3000.0)), 3)
+        else:
+            effective_gsd = resolve_adaptive_gsd(bbox, params.gsd_m, auto_scale=False, max_tile_px=1024)
+        chunk_max_px = 1024
+        chunk_overlap_m = 16.0
+    else:
+        pad_m = 2.5
+        padded_ext = QgsRectangle(
+            bbox.xMinimum() - pad_m,
+            bbox.yMinimum() - pad_m,
+            bbox.xMaximum() + pad_m,
+            bbox.yMaximum() + pad_m,
+        )
+        effective_gsd = resolve_adaptive_gsd(
+            bbox,
+            params.gsd_m,
+            auto_scale=getattr(params, "auto_scale_gsd", True),
+            max_tile_px=1600,
+        )
+        chunk_max_px = 1600
+        chunk_overlap_m = 6.0
+
+    chunks = list(
+        iter_chunk_extents_epsg5253(
+            padded_ext, effective_gsd, max_tile_px=chunk_max_px, overlap_m=chunk_overlap_m
+        )
     )
-    chunks = list(iter_chunk_extents_epsg5253(padded_ext, effective_gsd, max_tile_px=1600))
     all_buildings: List[ExtractedFeatureRecord] = []
     all_trees: List[ExtractedFeatureRecord] = []
     used_nir_any = False
+    actual_engine_used = "obia_fast"
     sampled_gsd = float(effective_gsd)
 
     for idx, chunk_rect in enumerate(chunks):
+        chunk_base_pct = 10 + 75 * (idx / max(len(chunks), 1))
+        chunk_span_pct = 75.0 / max(len(chunks), 1)
         if progress_cb is not None:
-            pct = int(10 + 75 * (idx / max(len(chunks), 1)))
-            progress_cb(pct)
+            progress_cb(int(chunk_base_pct))
 
         chunk_geom = QgsGeometry.fromRect(chunk_rect).intersection(aoi_geom_5253)
         if chunk_geom is None or chunk_geom.isEmpty() or chunk_geom.area() <= 0.1:
@@ -1291,9 +1567,25 @@ def run_extraction_pipeline(
 
         chunk_bldgs: List[ExtractedFeatureRecord] = []
         if params.extract_buildings:
-            chunk_bldgs = _extract_buildings_from_patch(
-                patch, veg_idx, params, start_id=len(all_buildings) + 1
-            )
+            if use_ai:
+                sub_cb = (
+                    (lambda p, b=chunk_base_pct, s=chunk_span_pct: progress_cb(int(b + s * 0.85 * (p / 100.0))))
+                    if progress_cb is not None
+                    else None
+                )
+                chunk_bldgs, actual_engine_used = _extract_buildings_from_ai_patch(
+                    patch,
+                    veg_idx,
+                    params,
+                    aoi_geom_5253=aoi_geom_5253,
+                    start_id=len(all_buildings) + 1,
+                    progress_cb=sub_cb,
+                )
+            else:
+                chunk_bldgs = _extract_buildings_from_patch(
+                    patch, veg_idx, params, start_id=len(all_buildings) + 1
+                )
+                actual_engine_used = "obia_fast"
             all_buildings.extend(chunk_bldgs)
 
         if params.extract_trees:
@@ -1307,11 +1599,17 @@ def run_extraction_pipeline(
         all_buildings = _deduplicate_overlapping_records(all_buildings, iou_threshold=0.40)
         all_trees = _deduplicate_overlapping_records(all_trees, iou_threshold=0.45)
 
-    # Overview preview patch capped at 900 px for fast UI rendering
+    # Overview preview patch tightly framing the user's AOI (capped at 900 px)
+    preview_ext = QgsRectangle(
+        bbox.xMinimum() - 3.0,
+        bbox.yMinimum() - 3.0,
+        bbox.xMaximum() + 3.0,
+        bbox.yMaximum() + 3.0,
+    )
     preview_patch = sample_raster_patch_epsg5253(
         raster_layer=raster_layer,
-        window_5253=padded_ext,
-        gsd_m=max(effective_gsd, max(padded_ext.width(), padded_ext.height()) / 900.0),
+        window_5253=preview_ext,
+        gsd_m=max(effective_gsd, max(preview_ext.width(), preview_ext.height()) / 900.0),
         aoi_geom_5253=aoi_geom_5253,
         max_dim=900,
     )
@@ -1341,6 +1639,7 @@ def run_extraction_pipeline(
         green_to_built_ratio=round(green_to_built, 4),
         open_pervious_ratio=round(open_pervious, 4),
         used_nir=used_nir_any,
+        used_ai_engine=actual_engine_used,
         sampled_gsd_m=round(sampled_gsd, 3),
         crs_authid=MANDATORY_CRS_AUTHID,
         preview_patch=preview_patch,

@@ -120,16 +120,16 @@
     <div class="wrap">
       <div class="hero-text grid hero-split">
         <div class="hero-copy span-6">
-          <p class="hero-notice">Release 2.0.0 for QGIS 3.22 to 4.99 in EPSG:5253</p>
-          <h1 id="hero-h">Satellite building and tree extraction plugin for QGIS</h1>
-          <p class="t-lead">Draw any study box or polygon over GeoTIFF orthophotos or live XYZ satellite tiles to vectorize orthogonalized roofs and individual tree crowns in EPSG:5253.</p>
+          <p class="hero-notice">Release 3.0.0 · Deep Learning ONNX (DINOv3 + UPerNet) for QGIS 3.22–4.99</p>
+          <h1 id="hero-h">AI satellite building and tree extraction plugin for QGIS</h1>
+          <p class="t-lead">Draw any study box or polygon over GeoTIFF orthophotos or live XYZ satellite tiles to extract individual architectural building footprints via HOTOSM DINOv3 ONNX and watershed tree crowns in EPSG:5253.</p>
           <div class="btn-row">
             <a class="btn btn--primary" href="https://github.com/baranadsuna/terra_trace" target="_blank" rel="noopener">Download QGIS plugin<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
-            <a class="btn btn--secondary" href="#methodology">Read OBIA equations</a>
+            <a class="btn btn--secondary" href="#methodology">Read AI &amp; OBIA equations</a>
           </div>
           <dl class="hero-facts">
-            <div><dt>Tile cap</dt><dd>2048 px</dd></div>
-            <div><dt>Verified refs</dt><dd>8 DOIs</dd></div>
+            <div><dt>AI engine</dt><dd>DINOv3 ONNX</dd></div>
+            <div><dt>Verified refs</dt><dd>10 DOIs</dd></div>
             <div><dt>Planar CRS</dt><dd>EPSG:5253</dd></div>
           </dl>
         </div>
@@ -222,8 +222,8 @@
         </div>
         <div class="span-6 start-7 proof-stats" data-moment="counter-rolls">
           <div class="proof-stat"><p class="t-stat">5253</p><p class="t-small muted">mandatory EPSG planar coordinate code</p></div>
-          <div class="proof-stat"><p class="t-stat">8 DOIs</p><p class="t-small muted">Crossref-verified remote sensing citations</p></div>
-          <div class="proof-stat"><p class="t-stat">2048 px</p><p class="t-small muted">chunk window cap for 16 GB RAM workstations</p></div>
+          <div class="proof-stat"><p class="t-stat">10 DOIs</p><p class="t-small muted">Crossref-verified AI &amp; remote sensing citations</p></div>
+          <div class="proof-stat"><p class="t-stat">256 px</p><p class="t-small muted">cosine-blended ONNX DINOv3 sliding windows</p></div>
           <div class="proof-stat"><p class="t-stat">4.99</p><p class="t-small muted">maximum supported QGIS 4 and Qt6 target</p></div>
         </div>
       </div>
@@ -233,18 +233,18 @@
   <section class="section ground-surface" id="methodology" style="--hm: 2" aria-labelledby="meth-h">
     <div class="wrap">
       <div class="section-head">
-        <h2 id="meth-h">OBIA equations in EPSG:5253</h2>
-        <p class="t-lead">Multiscale morphological top-hat profiles isolate pitched and flat roofs while Euclidean dome immersion splits touching tree canopies.</p>
+        <h2 id="meth-h">Deep Learning &amp; OBIA equations in EPSG:5253</h2>
+        <p class="t-lead">Boundary-carved DINOv3-S/16 + UPerNet posteriors separate touching apartments while Euclidean dome immersion splits tree canopies.</p>
       </div>
       <div class="grid">
         <div class="span-6 eq-list">
           <div class="eq-item">
-            <p class="eq-title">Morphological Building Index</p>
-            <p>Multiscale white top-hat across $S=\{5, 12, 24\}\text{ m}$ computes $\text{MBI} = |S|^{-1}\sum_{s}(B_{\max} - \gamma_s(B_{\max}))$.</p>
+            <p class="eq-title">Boundary-carved ONNX instance score</p>
+            <p>3-class softmax $(P_{\text{bldg}}, P_{\text{edge}}, P_{\text{bg}})$ carves touching seams via $C = \operatorname{clip}(P_{\text{bldg}} - 3.60\,P_{\text{edge}}, 0, 1)$.</p>
           </div>
           <div class="eq-item">
-            <p class="eq-title">Footprint orthogonalization</p>
-            <p>Roofs with $\mathcal{R} = A / A_{\text{OBB}} \ge 0.72$ snap to area-conserving oriented boxes; L-blocks align along $\theta_{\text{OBB}}$.</p>
+            <p class="eq-title">Smart architectural regularization</p>
+            <p>Roofs with $\mathcal{R} = A / A_{\text{OBB}} \ge 0.72$ snap to exact 4-corner OBB rectangles; L-shaped and curved blocks preserve wings.</p>
           </div>
           <div class="eq-item">
             <p class="eq-title">NDVI and RGB ExG-VARI fusion</p>
@@ -265,17 +265,17 @@
                     <span class="ui-term__title">terra_trace/verify</span>
                     <span class="ui-meta">pyqgis</span>
                     <span class="ui-spacer"></span>
-                    <span class="ui-chip ui-chip--plain ui-term__branch">v2.0.0</span>
+                    <span class="ui-chip ui-chip--plain ui-term__branch">v3.0.0</span>
                   </div>
                   <div class="ui-term__screen" data-term-screen>
                     <div class="ui-term__track" data-term-track>
                       <div class="ui-term__ln ui-term__cmd"><span class="ui-term__cwd">~/terra_trace</span><span class="ui-term__sig">$</span><span class="ui-term__typed" data-term-cmd>qgis test</span></div>
                       <div class="ui-term__ln ui-term__meter" data-term-out data-term-meter><span class="ui-term__bar" style="--p:1"><i></i></span><span class="ui-term__count" data-term-count>4 of 4 gates</span></div>
-                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">qt6_scan.py</span><span class="ui-term__n">10 files</span><span class="ui-term__t">140ms</span></div>
-                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">doi_dogrula.py</span><span class="ui-term__n">8 DOIs</span><span class="ui-term__t">620ms</span></div>
-                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">epsg5253.py</span><span class="ui-term__n">GPKG pass</span><span class="ui-term__t">210ms</span></div>
-                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">terra_e2e.py</span><span class="ui-term__n">3 bldg · 4 tree</span><span class="ui-term__t">1.15s</span></div>
-                      <div class="ui-term__ln ui-term__done" data-term-out data-term-done><span class="ui-term__ok"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 8.3 2.4 2.4 4.6-5"/></svg></span><b>Passed</b><span class="ui-term__dim">in 2.12s</span></div>
+                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">qt6_scan.py</span><span class="ui-term__n">11 files</span><span class="ui-term__t">145ms</span></div>
+                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">doi_dogrula.py</span><span class="ui-term__n">10 DOIs</span><span class="ui-term__t">740ms</span></div>
+                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">dinov3_onnx.py</span><span class="ui-term__n">18 bldg · 39 tree</span><span class="ui-term__t">3.51s</span></div>
+                      <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">terra_e2e.py</span><span class="ui-term__n">EPSG:5253</span><span class="ui-term__t">1.15s</span></div>
+                      <div class="ui-term__ln ui-term__done" data-term-out data-term-done><span class="ui-term__ok"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 8.3 2.4 2.4 4.6-5"/></svg></span><b>Passed</b><span class="ui-term__dim">in 5.55s</span></div>
                     </div>
                   </div>
                 </div>
@@ -291,10 +291,12 @@
     <div class="wrap">
       <div class="section-head">
         <h2 id="ref-h">Academic DOIs for TerraTrace</h2>
-        <p class="t-lead">All eight remote sensing, segmentation, and vector generalization papers resolve through Crossref and DOI.org verification.</p>
+        <p class="t-lead">All ten deep learning, remote sensing, segmentation, and vector generalization papers resolve through Crossref and DOI.org verification.</p>
       </div>
       <div class="grid">
         <ul class="cite-list span-6">
+          <li><span class="cite-name">Xiao et al. (2018): UPerNet parsing</span><a class="doi-link" href="https://doi.org/10.1007/978-3-030-01228-1_26" target="_blank" rel="noopener">10.1007/978-3-030-01228-1_26</a></li>
+          <li><span class="cite-name">Ronneberger et al. (2015): U-Net</span><a class="doi-link" href="https://doi.org/10.1007/978-3-319-24574-4_28" target="_blank" rel="noopener">10.1007/978-3-319-24574-4_28</a></li>
           <li><span class="cite-name">Huang &amp; Zhang (2011): Multiscale MBI</span><a class="doi-link" href="https://doi.org/10.14358/PERS.77.7.721" target="_blank" rel="noopener">10.14358/PERS.77.7.721</a></li>
           <li><span class="cite-name">Blaschke (2010): OBIA remote sensing</span><a class="doi-link" href="https://doi.org/10.1016/j.isprsjprs.2009.06.004" target="_blank" rel="noopener">10.1016/j.isprsjprs.2009.06.004</a></li>
           <li><span class="cite-name">Vincent &amp; Soille (1991): Immersion watersheds</span><a class="doi-link" href="https://doi.org/10.1109/34.87344" target="_blank" rel="noopener">10.1109/34.87344</a></li>
@@ -335,7 +337,7 @@
     <div class="closing__cta close--type">
       <div class="section-head">
         <h2 id="close-h">Download QGIS plugin</h2>
-        <p>Install TerraTrace v2.0.0 for QGIS 3.22 to 4.99 under GNU GPL v3.0 or later.</p>
+        <p>Install TerraTrace v3.0.0 for QGIS 3.22 to 4.99 under GNU GPL v3.0 or later.</p>
       </div>
       <a class="btn btn--primary btn--xl" href="https://github.com/baranadsuna/terra_trace" target="_blank" rel="noopener">Download QGIS plugin<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
     </div>

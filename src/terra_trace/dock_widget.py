@@ -81,6 +81,7 @@ from .layer_exporter import (
     export_html_synthesis_report,
     save_layers_to_geopackage,
 )
+from .onnx_building_engine import is_model_cached, is_onnxruntime_available
 from .qt_compat import (
     ALIGN_CENTER,
     ALIGN_LEFT,
@@ -208,6 +209,36 @@ QLabel#monoMeta {
     padding: 7px 10px;
     font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
     font-size: 11px;
+}
+QLabel#aiStatusReady {
+    color: #065F46;
+    background-color: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 10px;
+    font-weight: 600;
+}
+QLabel#aiStatusInfo {
+    color: #1E3A8A;
+    background-color: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 10px;
+    font-weight: 600;
+}
+QLabel#aiStatusOffline {
+    color: #92400E;
+    background-color: #FFFBEB;
+    border: 1px solid #FDE68A;
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-family: "Geist Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 10px;
+    font-weight: 600;
 }
 QFrame#hairline {
     background-color: #E2E8F0;
@@ -653,7 +684,7 @@ class TerraTraceDockWidget(QDockWidget):
         c1.addWidget(self.lbl_aoi_summary)
         lay.addWidget(card1)
 
-        # Card 2: Extraction Targets & Footprint Form
+        # Card 2: AI Engine, Targets & Footprint Form
         card2, c2 = self._make_card()
         self.lbl_sec_targets = QLabel()
         self.lbl_sec_targets.setObjectName("sectionHeading")
@@ -670,12 +701,29 @@ class TerraTraceDockWidget(QDockWidget):
         tgt_row.addStretch(1)
         c2.addLayout(tgt_row)
 
+        self.lbl_engine = QLabel()
+        self.lbl_engine.setObjectName("fieldLabel")
+        c2.addWidget(self.lbl_engine)
+
+        self.cmb_engine = QComboBox()
+        self.cmb_engine.setSizeAdjustPolicy(min_len_policy)
+        self.cmb_engine.addItem("", "ai_dinov3")
+        self.cmb_engine.addItem("", "ai_unet")
+        self.cmb_engine.addItem("", "obia_fast")
+        c2.addWidget(self.cmb_engine)
+
+        self.lbl_ai_status = QLabel()
+        self.lbl_ai_status.setObjectName("aiStatusReady")
+        self.lbl_ai_status.setWordWrap(True)
+        c2.addWidget(self.lbl_ai_status)
+
         self.lbl_shape = QLabel()
         self.lbl_shape.setObjectName("fieldLabel")
         c2.addWidget(self.lbl_shape)
 
         self.cmb_shape = QComboBox()
         self.cmb_shape.setSizeAdjustPolicy(min_len_policy)
+        self.cmb_shape.addItem("", "smart_architectural")
         self.cmb_shape.addItem("", "compact_quad")
         self.cmb_shape.addItem("", "orthogonal")
         self.cmb_shape.addItem("", "contour")
@@ -698,7 +746,7 @@ class TerraTraceDockWidget(QDockWidget):
         self.spn_gsd.setRange(0.10, 5.00)
         self.spn_gsd.setSingleStep(0.05)
         self.spn_gsd.setDecimals(2)
-        self.spn_gsd.setValue(0.30)
+        self.spn_gsd.setValue(0.35)
 
         prof_grid.addWidget(self.lbl_mode, 0, 0)
         prof_grid.addWidget(self.lbl_gsd, 0, 1)
@@ -747,14 +795,14 @@ class TerraTraceDockWidget(QDockWidget):
         self.spn_min_bldg = QDoubleSpinBox()
         self.spn_min_bldg.setRange(4.0, 5000.0)
         self.spn_min_bldg.setDecimals(1)
-        self.spn_min_bldg.setValue(18.0)
+        self.spn_min_bldg.setValue(22.0)
 
         self.lbl_max_bldg = QLabel()
         self.lbl_max_bldg.setObjectName("fieldLabel")
         self.spn_max_bldg = QDoubleSpinBox()
         self.spn_max_bldg.setRange(50.0, 200000.0)
         self.spn_max_bldg.setDecimals(0)
-        self.spn_max_bldg.setValue(25000.0)
+        self.spn_max_bldg.setValue(35000.0)
 
         self.lbl_mbi_thresh = QLabel()
         self.lbl_mbi_thresh.setObjectName("fieldLabel")
@@ -923,6 +971,7 @@ class TerraTraceDockWidget(QDockWidget):
         self.btn_clear_aoi.clicked.connect(self.clear_aoi)
         self.cmb_aoi_layer.currentIndexChanged.connect(self._on_vector_aoi_changed)
         self.chk_selected_only.toggled.connect(self._on_vector_aoi_changed)
+        self.cmb_engine.currentIndexChanged.connect(self._update_ai_status_badge)
         self.chk_auto_gsd.toggled.connect(self._on_auto_gsd_toggled)
         self.btn_browse_gpkg.clicked.connect(self._browse_gpkg)
         self.btn_preview.clicked.connect(self.run_live_preview)
@@ -996,10 +1045,17 @@ class TerraTraceDockWidget(QDockWidget):
         self.lbl_sec_targets.setText(tr("sec_targets"))
         self.chk_buildings.setText(tr("chk_buildings"))
         self.chk_trees.setText(tr("chk_trees"))
+        self.lbl_engine.setText(tr("lbl_engine"))
+        self.cmb_engine.setItemText(0, tr("eng_dinov3"))
+        self.cmb_engine.setItemText(1, tr("eng_unet"))
+        self.cmb_engine.setItemText(2, tr("eng_obia"))
+        self._update_ai_status_badge()
+
         self.lbl_shape.setText(tr("lbl_shape"))
-        self.cmb_shape.setItemText(0, tr("shape_compact"))
-        self.cmb_shape.setItemText(1, tr("shape_ortho"))
-        self.cmb_shape.setItemText(2, tr("shape_contour"))
+        self.cmb_shape.setItemText(0, tr("shape_smart"))
+        self.cmb_shape.setItemText(1, tr("shape_compact"))
+        self.cmb_shape.setItemText(2, tr("shape_ortho"))
+        self.cmb_shape.setItemText(3, tr("shape_contour"))
 
         self.lbl_mode.setText(tr("lbl_mode"))
         self.cmb_mode.setItemText(0, tr("mode_auto"))
@@ -1191,12 +1247,32 @@ class TerraTraceDockWidget(QDockWidget):
         self.lbl_aoi_summary.setText(tr("aoi_empty"))
         self.preview_widget.clear_preview()
 
+    def _update_ai_status_badge(self) -> None:
+        eng = str(self.cmb_engine.currentData() or "ai_dinov3")
+        if eng == "obia_fast":
+            self.lbl_ai_status.setObjectName("aiStatusOffline")
+            self.lbl_ai_status.setText("Offline Spectral OBIA · MBI + Roof/Shadow Engine")
+        elif not is_onnxruntime_available():
+            self.lbl_ai_status.setObjectName("aiStatusOffline")
+            self.lbl_ai_status.setText(tr("ai_status_no_ort"))
+        elif is_model_cached(eng):
+            self.lbl_ai_status.setObjectName("aiStatusReady")
+            self.lbl_ai_status.setText(tr("ai_status_ready"))
+        else:
+            self.lbl_ai_status.setObjectName("aiStatusInfo")
+            self.lbl_ai_status.setText(tr("ai_status_download"))
+        style = self.lbl_ai_status.style()
+        if style is not None:
+            style.unpolish(self.lbl_ai_status)
+            style.polish(self.lbl_ai_status)
+
     def collect_parameters(self) -> ExtractionParameters:
         return ExtractionParameters(
             extract_buildings=self.chk_buildings.isChecked(),
             extract_trees=self.chk_trees.isChecked(),
+            engine_mode=str(self.cmb_engine.currentData() or "ai_dinov3"),
             profile_mode=str(self.cmb_mode.currentData() or "auto"),
-            footprint_mode=str(self.cmb_shape.currentData() or "compact_quad"),
+            footprint_mode=str(self.cmb_shape.currentData() or "smart_architectural"),
             auto_scale_gsd=self.chk_auto_gsd.isChecked(),
             gsd_m=float(self.spn_gsd.value()),
             min_bldg_area_m2=float(self.spn_min_bldg.value()),
@@ -1294,8 +1370,14 @@ class TerraTraceDockWidget(QDockWidget):
                 if bldg_lyr is not None:
                     proj.addMapLayer(bldg_lyr)
 
+            eng_lbl = {
+                "ai_dinov3": "DINOv3 AI",
+                "ai_unet": "U-Net AI",
+                "obia_fast": "OBIA",
+            }.get(getattr(result, "used_ai_engine", "obia_fast"), "AI")
+            self._update_ai_status_badge()
             self.lbl_status.setText(
-                f"Done · {len(result.buildings)} buildings, {len(result.trees)} trees · {result.sampled_gsd_m:.2f} m/px · {MANDATORY_CRS_AUTHID}"
+                f"Done · {eng_lbl} · {len(result.buildings)} buildings, {len(result.trees)} trees · {result.sampled_gsd_m:.2f} m/px · {MANDATORY_CRS_AUTHID}"
             )
             return result
         finally:

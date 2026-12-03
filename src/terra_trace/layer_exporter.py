@@ -263,14 +263,17 @@ def export_html_synthesis_report(
   <h2>Auditable Parameter Record (Rule 5 — Researcher Control)</h2>
   <table>
     <tr><th>Parameter</th><th>Configured Value</th></tr>
+    <tr><td>Building detection engine &amp; shape mode</td><td>{html.escape(getattr(result, "used_ai_engine", params.engine_mode))} · {html.escape(params.footprint_mode)}</td></tr>
     <tr><td>Radiometric profile &amp; vegetation channel</td><td>{html.escape(params.profile_mode)} · {veg_mode}</td></tr>
-    <tr><td>Building roof sensitivity &amp; area bounds</td><td>{params.roof_sensitivity:.2f} · [{params.min_bldg_area_m2:.1f} m², {params.max_bldg_area_m2:,.1f} m²] · Orthogonalize={params.orthogonalize}</td></tr>
+    <tr><td>Building sensitivity &amp; area bounds</td><td>{params.roof_sensitivity:.2f} · [{params.min_bldg_area_m2:.1f} m², {params.max_bldg_area_m2:,.1f} m²] · Orthogonalize={params.orthogonalize}</td></tr>
     <tr><td>Canopy sensitivity, min crown &amp; watershed spacing</td><td>{params.veg_sensitivity:.2f} · ≥ {params.min_crown_area_m2:.1f} m² · {params.crown_spacing_m:.1f} m apex spacing</td></tr>
   </table>
 
   <h2>Verified Peer-Reviewed References (Rule 2 — Crossref Verified DOIs)</h2>
   <table>
     <tr><th>Citation</th><th>DOI</th></tr>
+    <tr><td>Xiao et al. (2018) — Unified Perceptual Parsing (UPerNet)</td><td><a class="doi" href="https://doi.org/10.1007/978-3-030-01228-1_26">10.1007/978-3-030-01228-1_26</a></td></tr>
+    <tr><td>Ronneberger, Fischer &amp; Brox (2015) — U-Net Convolutional Segmentation</td><td><a class="doi" href="https://doi.org/10.1007/978-3-319-24574-4_28">10.1007/978-3-319-24574-4_28</a></td></tr>
     <tr><td>Huang &amp; Zhang (2011) — Multiscale Morphological Building Index (MBI)</td><td><a class="doi" href="https://doi.org/10.14358/PERS.77.7.721">10.14358/PERS.77.7.721</a></td></tr>
     <tr><td>Blaschke (2010) — Object-Based Image Analysis (OBIA) for Remote Sensing</td><td><a class="doi" href="https://doi.org/10.1016/j.isprsjprs.2009.06.004">10.1016/j.isprsjprs.2009.06.004</a></td></tr>
     <tr><td>Vincent &amp; Soille (1991) — Immersion Watershed Segmentation</td><td><a class="doi" href="https://doi.org/10.1109/34.87344">10.1109/34.87344</a></td></tr>

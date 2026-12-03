@@ -2,6 +2,8 @@
 
 TerraTrace synthesizes mathematical formulations from the following Crossref-verified peer-reviewed publications:
 
+- **Xiao, T., Liu, Y., Zhou, B., Jiang, Y., & Sun, J. (2018).** *Unified Perceptual Parsing for Scene Understanding (UPerNet).* ECCV 2018, LNCS 11209. DOI: `10.1007/978-3-030-01228-1_26`
+- **Ronneberger, O., Fischer, P., & Brox, T. (2015).** *U-Net: Convolutional Networks for Biomedical Image Segmentation.* MICCAI 2015, LNCS 9351. DOI: `10.1007/978-3-319-24574-4_28`
 - **Huang, X., & Zhang, L. (2011).** *A Multidirectional and Multiscale Morphological Index for Automatic Building Extraction from Multispectral GeoEye-1 Imagery.* Photogrammetric Engineering & Remote Sensing. DOI: `10.14358/PERS.77.7.721`
 - **Blaschke, T. (2010).** *Object based image analysis for remote sensing.* ISPRS Journal of Photogrammetry and Remote Sensing. DOI: `10.1016/j.isprsjprs.2009.06.004`
 - **Vincent, L., & Soille, P. (1991).** *Watersheds in digital spaces: an efficient algorithm based on immersion simulations.* IEEE TPAMI. DOI: `10.1109/34.87344`

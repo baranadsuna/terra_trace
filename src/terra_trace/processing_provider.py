@@ -42,6 +42,7 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
     INPUT_AOI = "INPUT_AOI"
     EXTRACT_BUILDINGS = "EXTRACT_BUILDINGS"
     EXTRACT_TREES = "EXTRACT_TREES"
+    ENGINE_MODE = "ENGINE_MODE"
     FOOTPRINT_MODE = "FOOTPRINT_MODE"
     AUTO_SCALE_GSD = "AUTO_SCALE_GSD"
     GSD_M = "GSD_M"
@@ -68,8 +69,9 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "Extracts orthogonalized building footprints (MBI + roof/shadow OBIA) and "
-            "individual tree crowns (NDVI / ExG-VARI + immersion watershed) inside a "
+            "Extracts individual building footprints using pre-trained ONNX Deep Learning "
+            "(HOTOSM fAIr DINOv3-S/16 + UPerNet or GeoBase U-Net, with offline OBIA fallback) "
+            "and individual tree crowns (NDVI / ExG-VARI + immersion watershed) inside a "
             "polygon study area. All outputs are strictly projected in EPSG:5253 (TUREF / TM30)."
         )
 
@@ -91,17 +93,34 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterBoolean(self.EXTRACT_TREES, "Extract Individual Tree Crowns", True))
         self.addParameter(
             QgsProcessingParameterEnum(
+                self.ENGINE_MODE,
+                "Building Detection Engine",
+                options=[
+                    "AI · HOTOSM DINOv3 + UPerNet (Recommended)",
+                    "AI · GeoBase U-Net Fast (30 MB)",
+                    "Spectral OBIA (Offline / No-AI)",
+                ],
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
                 self.FOOTPRINT_MODE,
                 "Building Footprint Shape",
-                options=["Compact Square / Quad (Recommended)", "Orthogonal Multi-Wing", "Exact Contour"],
+                options=[
+                    "Smart Architectural (Recommended)",
+                    "Strict Compact Square / Quad",
+                    "Orthogonal Multi-Wing",
+                    "Exact Roof Contour",
+                ],
                 defaultValue=0,
             )
         )
         self.addParameter(QgsProcessingParameterBoolean(self.AUTO_SCALE_GSD, "Auto-Scale Resolution Across All Zooms", True))
-        self.addParameter(QgsProcessingParameterNumber(self.GSD_M, "Sampling Ground Resolution (m/px)", type=_DOUBLE_TYPE, defaultValue=0.30, minValue=0.05, maxValue=5.0))
-        self.addParameter(QgsProcessingParameterNumber(self.ROOF_SENSITIVITY, "Building Roof Sensitivity (0.10 - 0.90)", type=_DOUBLE_TYPE, defaultValue=0.52, minValue=0.10, maxValue=0.90))
-        self.addParameter(QgsProcessingParameterNumber(self.MIN_BLDG_AREA, "Minimum Building Footprint Area (m²)", type=_DOUBLE_TYPE, defaultValue=18.0, minValue=2.0, maxValue=5000.0))
-        self.addParameter(QgsProcessingParameterBoolean(self.ORTHOGONALIZE, "Orthogonalize Building Corners", True))
+        self.addParameter(QgsProcessingParameterNumber(self.GSD_M, "Sampling Ground Resolution (m/px)", type=_DOUBLE_TYPE, defaultValue=0.35, minValue=0.05, maxValue=5.0))
+        self.addParameter(QgsProcessingParameterNumber(self.ROOF_SENSITIVITY, "Building Detection Sensitivity (0.10 - 0.90)", type=_DOUBLE_TYPE, defaultValue=0.52, minValue=0.10, maxValue=0.90))
+        self.addParameter(QgsProcessingParameterNumber(self.MIN_BLDG_AREA, "Minimum Building Footprint Area (m²)", type=_DOUBLE_TYPE, defaultValue=22.0, minValue=2.0, maxValue=5000.0))
+        self.addParameter(QgsProcessingParameterBoolean(self.ORTHOGONALIZE, "Orthogonalize Complex Building Wings", True))
         self.addParameter(QgsProcessingParameterNumber(self.VEG_SENSITIVITY, "Tree Canopy Sensitivity (0.10 - 0.90)", type=_DOUBLE_TYPE, defaultValue=0.52, minValue=0.10, maxValue=0.90))
         self.addParameter(QgsProcessingParameterNumber(self.MIN_CROWN_AREA, "Minimum Tree Crown Area (m²)", type=_DOUBLE_TYPE, defaultValue=3.5, minValue=0.5, maxValue=1000.0))
         self.addParameter(QgsProcessingParameterNumber(self.CROWN_SPACING, "Watershed Crown Peak Spacing (m)", type=_DOUBLE_TYPE, defaultValue=3.2, minValue=1.0, maxValue=25.0))
@@ -132,11 +151,14 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
             raise QgsProcessingException("Study area polygon source contains no valid geometries.")
 
         aoi_geom_5253 = QgsGeometry.unaryUnion(geoms) if len(geoms) > 1 else geoms[0]
+        eng_idx = self.parameterAsEnum(parameters, self.ENGINE_MODE, context)
+        engine_mode = ("ai_dinov3", "ai_unet", "obia_fast")[min(max(int(eng_idx), 0), 2)]
         mode_idx = self.parameterAsEnum(parameters, self.FOOTPRINT_MODE, context)
-        footprint_mode = ("compact_quad", "orthogonal", "contour")[min(max(int(mode_idx), 0), 2)]
+        footprint_mode = ("smart_architectural", "compact_quad", "orthogonal", "contour")[min(max(int(mode_idx), 0), 3)]
         params = ExtractionParameters(
             extract_buildings=self.parameterAsBool(parameters, self.EXTRACT_BUILDINGS, context),
             extract_trees=self.parameterAsBool(parameters, self.EXTRACT_TREES, context),
+            engine_mode=engine_mode,
             footprint_mode=footprint_mode,
             auto_scale_gsd=self.parameterAsBool(parameters, self.AUTO_SCALE_GSD, context),
             gsd_m=self.parameterAsDouble(parameters, self.GSD_M, context),
