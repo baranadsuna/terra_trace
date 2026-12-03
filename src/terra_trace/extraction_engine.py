@@ -16,6 +16,7 @@ All spatial measurements, thresholds, and output geometries are strictly planar
 in EPSG:5253 (TUREF / TM30).
 """
 
+import gc
 import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,10 +28,13 @@ from scipy import ndimage as ndi
 gdal.DontUseExceptions()
 
 from qgis.core import (
+    QgsFeature,
     QgsGeometry,
     QgsPointXY,
     QgsRasterLayer,
     QgsRectangle,
+    QgsSpatialIndex,
+    QgsWkbTypes,
 )
 
 from .onnx_building_engine import (
@@ -469,6 +473,79 @@ def compute_building_evidence(
     return np.clip(evidence, 0.0, 1.0).astype(np.float32)
 
 
+_GEOM_POLYGON_TYPE = (
+    QgsWkbTypes.GeometryType.PolygonGeometry
+    if hasattr(QgsWkbTypes, "GeometryType")
+    else QgsWkbTypes.PolygonGeometry
+)
+
+
+def _iter_polygon_rings_safe(geom: Optional[QgsGeometry]) -> List[List[List[QgsPointXY]]]:
+    """
+    Safely extract all polygon ring lists from any QgsGeometry (Polygon, MultiPolygon,
+    or GeometryCollection) without ever triggering QGIS 3.44+ TypeError on .asPolygon().
+    """
+    if geom is None or geom.isEmpty():
+        return []
+    out: List[List[List[QgsPointXY]]] = []
+    wkb_flat = QgsWkbTypes.flatType(geom.wkbType())
+    gc_type = getattr(QgsWkbTypes, "Type", QgsWkbTypes).GeometryCollection
+    if wkb_flat == gc_type:
+        for part in geom.asGeometryCollection():
+            out.extend(_iter_polygon_rings_safe(part))
+        return out
+    if geom.type() != _GEOM_POLYGON_TYPE:
+        return []
+    try:
+        if geom.isMultipart():
+            for poly in geom.asMultiPolygon():
+                if poly and len(poly[0]) >= 4:
+                    out.append(poly)
+        else:
+            poly = geom.asPolygon()
+            if poly and len(poly[0]) >= 4:
+                out.append(poly)
+    except (TypeError, RuntimeError):
+        pass
+    return out
+
+
+def _largest_polygon_rings(geom: Optional[QgsGeometry]) -> Optional[List[List[QgsPointXY]]]:
+    """Return the rings of the largest valid polygon part in `geom`, or None."""
+    polys = _iter_polygon_rings_safe(geom)
+    if not polys:
+        return None
+    if len(polys) == 1:
+        return polys[0]
+    best = None
+    best_area = -1.0
+    for rings in polys:
+        g = QgsGeometry.fromPolygonXY(rings)
+        if g is not None and not g.isEmpty():
+            a = g.area()
+            if a > best_area:
+                best_area = a
+                best = rings
+    return best
+
+
+def _sanitize_to_single_polygon(geom: Optional[QgsGeometry]) -> Optional[QgsGeometry]:
+    """Convert any Polygon / MultiPolygon / GeometryCollection into its largest valid single Polygon."""
+    rings = _largest_polygon_rings(geom)
+    if not rings:
+        return None
+    out = QgsGeometry.fromPolygonXY(rings)
+    if out is None or out.isEmpty():
+        return None
+    if not out.isGeosValid():
+        repaired = out.makeValid()
+        repaired_rings = _largest_polygon_rings(repaired)
+        if not repaired_rings:
+            return None
+        out = QgsGeometry.fromPolygonXY(repaired_rings)
+    return out if (out is not None and not out.isEmpty() and out.area() > 0.0) else None
+
+
 def _polygonize_label_array(
     labels: np.ndarray,
     geotransform: Tuple[float, float, float, float, float, float],
@@ -517,10 +594,9 @@ def _polygonize_label_array(
     results: List[Tuple[int, QgsGeometry]] = []
     for lbl, g_list in grouped.items():
         merged = QgsGeometry.unaryUnion(g_list) if len(g_list) > 1 else g_list[0]
-        if not merged.isGeosValid():
-            merged = merged.makeValid()
-        if merged is not None and not merged.isEmpty():
-            results.append((lbl, merged))
+        clean = _sanitize_to_single_polygon(merged)
+        if clean is not None:
+            results.append((lbl, clean))
     return results
 
 
@@ -629,7 +705,7 @@ def regularize_building_footprint(
     if rectangularity >= 0.72 and obb_geom is not None and not obb_geom.isEmpty():
         scale = math.sqrt(rectangularity)
         center = obb_geom.centroid().asPoint()
-        poly = obb_geom.asPolygon()
+        poly = _largest_polygon_rings(obb_geom)
         if poly and len(poly[0]) >= 4:
             scaled_ring = [
                 QgsPointXY(
@@ -646,23 +722,18 @@ def regularize_building_footprint(
     pivot = simp.centroid().asPoint()
     local_geom = QgsGeometry(simp)
     local_geom.rotate(-obb_angle, pivot)
-    poly_rings = local_geom.asPolygon()
-    if not poly_rings and local_geom.isMultipart():
-        mpoly = local_geom.asMultiPolygon()
-        if mpoly:
-            poly_rings = max(mpoly, key=lambda rings: QgsGeometry.fromPolygonXY(rings).area())
+    poly_rings = _largest_polygon_rings(local_geom)
 
     if poly_rings:
         new_rings = [_orthogonalize_ring(r, max(0.45, simplify_tol_m * 1.4)) for r in poly_rings]
         if len(new_rings[0]) >= 4:
-            ortho_geom = QgsGeometry.fromPolygonXY(new_rings)
-            if not ortho_geom.isGeosValid():
-                ortho_geom = ortho_geom.makeValid()
-            if ortho_geom is not None and not ortho_geom.isEmpty() and ortho_geom.area() > 0.5 * orig_area:
+            ortho_geom = _sanitize_to_single_polygon(QgsGeometry.fromPolygonXY(new_rings))
+            if ortho_geom is not None and ortho_geom.area() > 0.5 * orig_area:
                 ortho_geom.rotate(obb_angle, pivot)
                 return ortho_geom, rectangularity, obb_angle
 
-    return simp, rectangularity, obb_angle
+    clean_simp = _sanitize_to_single_polygon(simp)
+    return (clean_simp if clean_simp is not None else geom), rectangularity, obb_angle
 
 
 def _angular_diff_mod90(a: float, b: float) -> float:
@@ -821,7 +892,7 @@ def fit_compact_building_quad(
     # whereas grid_angle is CCW-from-East mod 90 deg).
     theta_ccw = (90.0 - obb_angle_cw) % 90.0
     if obb_geom is not None and not obb_geom.isEmpty():
-        obb_poly = obb_geom.asPolygon()
+        obb_poly = _largest_polygon_rings(obb_geom)
         if obb_poly and len(obb_poly[0]) >= 3:
             p0, p1 = obb_poly[0][0], obb_poly[0][1]
             ex, ey = float(p1.x() - p0.x()), float(p1.y() - p0.y())
@@ -906,22 +977,24 @@ def fit_compact_building_quad(
 
 def _resolve_quad_overlaps(records: List[ExtractedFeatureRecord]) -> List[ExtractedFeatureRecord]:
     """
-    Ensure adjacent compact building quads never overlap:
+    Ensure adjacent building polygons never overlap using an O(N log N) C++ QgsSpatialIndex:
     - Heavy overlap (>= 35% of smaller box) -> drop lower-confidence duplicate.
-    - Minor edge overlap -> trim cleanly via planar difference without re-inflating OBB.
+    - Minor edge overlap -> trim cleanly via planar difference & sanitize to single Polygon.
     """
     if len(records) <= 1:
         return records
     ordered = sorted(records, key=lambda r: (r.confidence, r.area_m2), reverse=True)
     kept: List[ExtractedFeatureRecord] = []
+    sidx = QgsSpatialIndex()
 
     for cand in ordered:
-        c_geom = cand.geometry_5253
+        c_geom = _sanitize_to_single_polygon(cand.geometry_5253)
+        if c_geom is None:
+            continue
         c_bbox = c_geom.boundingBox()
         drop = False
-        for existing in kept:
-            if not c_bbox.intersects(existing.geometry_5253.boundingBox()):
-                continue
+        for hit_id in sidx.intersects(c_bbox):
+            existing = kept[hit_id]
             inter = c_geom.intersection(existing.geometry_5253)
             if inter is None or inter.isEmpty():
                 continue
@@ -932,19 +1005,10 @@ def _resolve_quad_overlaps(records: List[ExtractedFeatureRecord]) -> List[Extrac
             if (ia / min_a) >= 0.35:
                 drop = True
                 break
-            trimmed = c_geom.difference(existing.geometry_5253.buffer(0.45, 2))
-            if trimmed is None or trimmed.isEmpty() or trimmed.area() < 0.45 * cand.area_m2:
+            trimmed = _sanitize_to_single_polygon(c_geom.difference(existing.geometry_5253.buffer(0.45, 2)))
+            if trimmed is None or trimmed.area() < 0.45 * cand.area_m2:
                 drop = True
                 break
-            if trimmed.isMultipart():
-                parts = trimmed.asMultiPolygon()
-                if not parts:
-                    drop = True
-                    break
-                trimmed = max(
-                    (QgsGeometry.fromPolygonXY(p) for p in parts),
-                    key=lambda g: g.area(),
-                )
             c_geom = trimmed
             c_bbox = c_geom.boundingBox()
 
@@ -952,7 +1016,11 @@ def _resolve_quad_overlaps(records: List[ExtractedFeatureRecord]) -> List[Extrac
             cand.geometry_5253 = c_geom
             cand.area_m2 = round(c_geom.area(), 2)
             cand.perimeter_m = round(max(c_geom.length(), 1e-6), 2)
+            fid = len(kept)
             kept.append(cand)
+            feat = QgsFeature(fid)
+            feat.setGeometry(c_geom)
+            sidx.addFeature(feat)
 
     for idx, rec in enumerate(kept, start=1):
         rec.feature_id = idx
@@ -1383,24 +1451,41 @@ def _extract_trees_from_patch(
         ndi.mean(veg_index, labels=crown_labels, index=present_lbls) if present_lbls else []
     )
 
-    bldg_union = QgsGeometry.unaryUnion(building_geoms) if building_geoms else None
+    bldg_sidx = QgsSpatialIndex() if building_geoms else None
+    if bldg_sidx is not None and building_geoms:
+        for b_i, bg in enumerate(building_geoms):
+            if bg is not None and not bg.isEmpty():
+                bf = QgsFeature(b_i)
+                bf.setGeometry(bg)
+                bldg_sidx.addFeature(bf)
+
     records: List[ExtractedFeatureRecord] = []
     next_id = start_id
 
     for (lbl, raw_geom), mean_v in zip(raw_polys, mean_veg_scores):
         geom = raw_geom
-        if bldg_union is not None and not bldg_union.isEmpty() and geom.intersects(bldg_union):
-            diff = geom.difference(bldg_union)
-            if diff is None or diff.isEmpty():
-                continue
-            geom = diff
+        if bldg_sidx is not None and building_geoms:
+            hits = bldg_sidx.intersects(geom.boundingBox())
+            if hits:
+                for hi in hits:
+                    bg = building_geoms[hi]
+                    if geom.intersects(bg):
+                        diff = _sanitize_to_single_polygon(geom.difference(bg))
+                        if diff is None:
+                            geom = None
+                            break
+                        geom = diff
+                if geom is None:
+                    continue
 
         # Smooth stair-step pixel edges into organic tree crown contours
         smooth_r = max(0.18, 0.65 * gsd)
-        smoothed = geom.buffer(smooth_r, 8).buffer(-smooth_r, 8)
-        if smoothed is not None and not smoothed.isEmpty() and smoothed.area() > 0.5 * geom.area():
+        smoothed = _sanitize_to_single_polygon(geom.buffer(smooth_r, 8).buffer(-smooth_r, 8))
+        if smoothed is not None and smoothed.area() > 0.5 * geom.area():
             geom = smoothed
-        geom = geom.simplify(max(0.12, 0.45 * gsd))
+        geom = _sanitize_to_single_polygon(geom.simplify(max(0.12, 0.45 * gsd)))
+        if geom is None:
+            continue
 
         area_m2 = geom.area()
         if area_m2 < params.min_crown_area_m2 or area_m2 > 6500.0:
@@ -1444,17 +1529,18 @@ def _deduplicate_overlapping_records(
     records: List[ExtractedFeatureRecord],
     iou_threshold: float = 0.40,
 ) -> List[ExtractedFeatureRecord]:
-    """Deduplicate features along tile chunk overlaps while re-indexing sequential IDs."""
+    """Deduplicate features along tile chunk overlaps in O(N log N) via QgsSpatialIndex."""
     if len(records) <= 1:
         return records
     ordered = sorted(records, key=lambda r: (r.confidence, r.area_m2), reverse=True)
     kept: List[ExtractedFeatureRecord] = []
+    sidx = QgsSpatialIndex()
+
     for cand in ordered:
         c_bbox = cand.geometry_5253.boundingBox()
         duplicate = False
-        for existing in kept:
-            if not c_bbox.intersects(existing.geometry_5253.boundingBox()):
-                continue
+        for hit_id in sidx.intersects(c_bbox):
+            existing = kept[hit_id]
             inter = cand.geometry_5253.intersection(existing.geometry_5253)
             if inter is not None and not inter.isEmpty():
                 ia = inter.area()
@@ -1463,7 +1549,11 @@ def _deduplicate_overlapping_records(
                     duplicate = True
                     break
         if not duplicate:
+            fid = len(kept)
             kept.append(cand)
+            feat = QgsFeature(fid)
+            feat.setGeometry(cand.geometry_5253)
+            sidx.addFeature(feat)
 
     for idx, rec in enumerate(kept, start=1):
         rec.feature_id = idx
@@ -1495,7 +1585,8 @@ def run_extraction_pipeline(
 
     if use_ai:
         # Neural models (DINOv3 / U-Net) require ~90m spatial context on micro-parcels
-        # and perform best around 0.30-0.55 m/px (capped smoothly for macro districts).
+        # and scale cleanly up to city/metropolitan extents by capping total pixel span
+        # to <= ~2800 px (max ~9 chunks of 1024 px -> bounded RAM & bounded runtime).
         pad_x = max(6.0, 0.5 * max(0.0, 90.0 - bbox.width()))
         pad_y = max(6.0, 0.5 * max(0.0, 90.0 - bbox.height()))
         padded_ext = QgsRectangle(
@@ -1510,12 +1601,21 @@ def run_extraction_pipeline(
                 effective_gsd = 0.35
             elif max_span <= 1100.0:
                 effective_gsd = 0.45
+            elif max_span <= 2400.0:
+                effective_gsd = round(max(0.55, max_span / 2200.0), 3)
             else:
-                effective_gsd = round(min(1.10, max(0.50, max_span / 3000.0)), 3)
+                # City / metropolitan scale (e.g. 5 km - 50 km): keep AI grid <= 2x2 chunks (<= 1800 px)
+                effective_gsd = round(max(1.10, max_span / 1800.0), 3)
         else:
             effective_gsd = resolve_adaptive_gsd(bbox, params.gsd_m, auto_scale=False, max_tile_px=1024)
+            # Even in manual mode, cap AI total span to <= 3800 px (~16 chunks) to prevent OOM/hang
+            if (max_span / max(effective_gsd, 0.05)) > 3800.0:
+                effective_gsd = round(max_span / 3600.0, 3)
+                log_info(
+                    f"Raised AI GSD to {effective_gsd:.2f} m/px for city-scale memory & latency safety."
+                )
         chunk_max_px = 1024
-        chunk_overlap_m = 16.0
+        chunk_overlap_m = max(16.0, 12.0 * effective_gsd)
     else:
         pad_m = 2.5
         padded_ext = QgsRectangle(
@@ -1594,6 +1694,10 @@ def run_extraction_pipeline(
                 patch, veg_idx, params, building_geoms=b_geoms, start_id=len(all_trees) + 1
             )
             all_trees.extend(chunk_trees)
+
+        del patch, veg_idx
+        if len(chunks) > 2 and (idx % 2 == 1):
+            gc.collect()
 
     if len(chunks) > 1:
         all_buildings = _deduplicate_overlapping_records(all_buildings, iou_threshold=0.40)

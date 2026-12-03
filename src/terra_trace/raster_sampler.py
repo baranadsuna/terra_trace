@@ -133,13 +133,12 @@ def resolve_adaptive_gsd(
         elif max_span <= 900.0:
             # Urban block / neighborhood
             eff = min(max(req, 0.20), 0.40)
+        elif max_span <= 2500.0:
+            # District scale: cap grid to ~2800 px span
+            eff = max(req, max_span / 2800.0)
         else:
-            # District / city scale: cap chunk grid to ~3x3 (4200 px span) up to 2.0 m/px
-            min_gsd_for_cap = max_span / 4200.0
-            eff = max(req, min(2.00, min_gsd_for_cap))
-            # For huge regional extents (> 9.6 km), ensure chunk count stays <= 25
-            if (max_span / eff) > (max_tile_px * 5.0):
-                eff = max_span / (max_tile_px * 4.8)
+            # City / metropolitan scale (2.5 km - 100 km): keep grid <= 2x2 chunks (~2800 px total)
+            eff = max(req, max_span / 2800.0)
         return round(float(eff), 3)
 
     # Even in manual mode, prevent OOM / extreme chunk counts (> 25 tiles)

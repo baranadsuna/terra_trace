@@ -477,7 +477,20 @@ class LivePatchPreviewWidget(QWidget):
     def _draw_qgs_geom(painter: QPainter, geom: QgsGeometry, map_fn) -> None:
         if geom is None or geom.isEmpty():
             return
-        polys = geom.asMultiPolygon() if geom.isMultipart() else ([geom.asPolygon()] if geom.asPolygon() else [])
+        try:
+            if geom.isMultipart():
+                polys = geom.asMultiPolygon()
+            else:
+                p = geom.asPolygon()
+                polys = [p] if p else []
+        except (TypeError, RuntimeError):
+            polys = []
+            try:
+                for part in geom.asGeometryCollection():
+                    LivePatchPreviewWidget._draw_qgs_geom(painter, part, map_fn)
+            except Exception:
+                pass
+            return
         for rings in polys:
             if not rings:
                 continue
@@ -1327,11 +1340,15 @@ class TerraTraceDockWidget(QDockWidget):
         QApplication.processEvents()
 
         try:
+            def _on_progress(pct: int) -> None:
+                self.progress.setValue(int(pct))
+                QApplication.processEvents()
+
             result = run_extraction_pipeline(
                 raster_layer=raster,
                 aoi_geom_5253=self.current_aoi_5253,
                 params=params,
-                progress_cb=lambda p: self.progress.setValue(int(p)),
+                progress_cb=_on_progress,
             )
             self.last_result = result
 
