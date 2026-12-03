@@ -1,0 +1,104 @@
+name: Daily Routine Health Check
+
+on:
+  schedule:
+    - cron: "15 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run static health check & update MAINTENANCE.md
+        run: |
+          python3 - <<'PY'
+          import configparser
+          import os
+          import py_compile
+          import re
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+          tr_tz = timezone(timedelta(hours=3))
+          today = datetime.now(tr_tz).strftime("%Y-%m-%d")
+
+          py_files = [
+              p for p in Path(".").rglob("*.py")
+              if ".git" not in p.parts and "__pycache__" not in p.parts
+          ]
+          for pf in py_files:
+              py_compile.compile(str(pf), doraise=True)
+
+          qt_issues = []
+          for pf in py_files:
+              if "tests" in pf.parts:
+                  continue
+              txt = pf.read_text(encoding="utf-8", errors="ignore")
+              if re.search(r"^\s*(from|import)\s+PyQt[56]\b", txt, re.MULTILINE):
+                  qt_issues.append(str(pf))
+          if qt_issues:
+              raise SystemExit(f"Direct PyQt5/PyQt6 imports found: {qt_issues}")
+
+          meta_summary = "No metadata.txt (profile/docs repo)"
+          metas = [p for p in Path(".").rglob("metadata.txt") if ".git" not in p.parts]
+          if metas:
+              cp = configparser.ConfigParser(interpolation=None)
+              cp.read(metas[0], encoding="utf-8")
+              ver = cp.get("general", "version", fallback="?")
+              qt6 = cp.get("general", "supportsQt6", fallback="?")
+              qmin = cp.get("general", "qgisMinimumVersion", fallback="?")
+              qmax = cp.get("general", "qgisMaximumVersion", fallback="?")
+              meta_summary = f"v{ver} | QGIS {qmin}-{qmax} | supportsQt6={qt6}"
+
+          maint = Path("MAINTENANCE.md")
+          header = "# Routine Maintenance & Health Check Log\n\n"
+          if maint.exists():
+              old = maint.read_text(encoding="utf-8")
+              if f"## {today}" in old:
+                  print(f"MAINTENANCE.md already has entry for {today}.")
+                  raise SystemExit(0)
+              body = old[len(header):] if old.startswith(header) else old
+          else:
+              body = ""
+
+          entry = (
+              f"## {today} — Daily Automated Health Check: OK\n"
+              f"- **Metadata / Target:** {meta_summary}\n"
+              f"- **Checks:** Python syntax compileall ({len(py_files)} files) PASS | "
+              "Qt5/Qt6 `qgis.PyQt` compliance PASS\n"
+              "- **Status:** Routine automated check passed with no issues. Active maintenance continues.\n\n"
+          )
+
+          # Keep the latest 30 log entries so MAINTENANCE.md stays concise
+          sections = re.split(r"(?=^## \d{4}-\d{2}-\d{2})", body, flags=re.MULTILINE)
+          sections = [s for s in sections if s.strip()][:29]
+          maint.write_text(header + entry + "".join(sections), encoding="utf-8")
+          print(f"Updated MAINTENANCE.md for {today} ({len(py_files)} py files checked).")
+          PY
+
+      - name: Commit and push daily maintenance update
+        run: |
+          if git diff --quiet MAINTENANCE.md && [ -z "$(git status --porcelain MAINTENANCE.md)" ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git config user.name "Baran Adsuna"
+          git config user.email "baranadsuna@users.noreply.github.com"
+          git add MAINTENANCE.md
+          git commit -m "chore: daily routine health check ($(TZ='Europe/Istanbul' date +%Y-%m-%d))"
+          git pull --rebase origin main
+          git push origin main
