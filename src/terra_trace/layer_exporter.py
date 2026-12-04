@@ -255,7 +255,7 @@ def export_html_synthesis_report(
     <div class="card"><div class="card-lbl">Study area</div><div class="card-val">{result.aoi_area_m2:,.1f} m²</div></div>
     <div class="card"><div class="card-lbl">Extracted buildings</div><div class="card-val">{len(result.buildings)} ({result.built_area_m2:,.1f} m²)</div></div>
     <div class="card"><div class="card-lbl">Delineated tree crowns</div><div class="card-val">{len(result.trees)} ({result.canopy_area_m2:,.1f} m²)</div></div>
-    <div class="card"><div class="card-lbl">Building coverage (TAKS)</div><div class="card-val">{result.bcr_taks * 100.0:.2f}%</div></div>
+    <div class="card"><div class="card-lbl">Building coverage (BCR)</div><div class="card-val">{result.bcr_taks * 100.0:.2f}%</div></div>
     <div class="card"><div class="card-lbl">Tree canopy coverage</div><div class="card-val">{result.canopy_ratio * 100.0:.2f}%</div></div>
     <div class="card"><div class="card-lbl">Green-to-built balance</div><div class="card-val">{result.green_to_built_ratio:.2f}×</div></div>
   </div>

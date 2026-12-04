@@ -4,9 +4,11 @@ TerraTrace - Interactive Study Area (AOI) Canvas Map Tools & EPSG:5253 Resolver.
 Provides:
 1. RectangleAoiMapTool: Click-and-drag rectangular selection on QGIS map canvas.
 2. PolygonAoiMapTool: Multi-vertex polygon drawing (left-click vertices, right-click close).
-3. Strict reprojection and topological validation into EPSG:5253 (TUREF / TM30).
+3. CircleAoiMapTool: Center-and-radius true metric circle selection on QGIS map canvas.
+4. Strict reprojection and topological validation into/from EPSG:5253 (TUREF / TM30).
 """
 
+import math
 from typing import List, Optional, Tuple
 
 from qgis.PyQt.QtCore import pyqtSignal
@@ -59,6 +61,43 @@ def transform_geometry_to_epsg5253(
         if repaired is not None and not repaired.isEmpty():
             out_geom = repaired
     return out_geom
+
+
+def transform_geometry_from_epsg5253(
+    geom_5253: QgsGeometry,
+    target_crs: Optional[QgsCoordinateReferenceSystem],
+    project: Optional[QgsProject] = None,
+) -> QgsGeometry:
+    """Transform an EPSG:5253 geometry into `target_crs` for persistent canvas overlay rendering."""
+    if geom_5253 is None or geom_5253.isEmpty():
+        return QgsGeometry()
+    out_geom = QgsGeometry(geom_5253)
+    src_crs = get_target_crs()
+    if target_crs is not None and target_crs.isValid() and target_crs.authid() != MANDATORY_CRS_AUTHID:
+        ctx = (project or QgsProject.instance()).transformContext()
+        xform = QgsCoordinateTransform(src_crs, target_crs, ctx)
+        out_geom.transform(xform)
+    return out_geom
+
+
+def build_metric_circle_epsg5253(
+    center_5253: QgsPointXY,
+    radius_m: float,
+    segments: int = 72,
+) -> QgsGeometry:
+    """Construct a true planar circle polygon in EPSG:5253 meters."""
+    r = max(float(radius_m), 1.0)
+    cx, cy = float(center_5253.x()), float(center_5253.y())
+    n = max(24, int(segments))
+    ring = [
+        QgsPointXY(
+            cx + r * math.cos(2.0 * math.pi * i / n),
+            cy + r * math.sin(2.0 * math.pi * i / n),
+        )
+        for i in range(n)
+    ]
+    ring.append(QgsPointXY(ring[0].x(), ring[0].y()))
+    return QgsGeometry.fromPolygonXY([ring])
 
 
 def extract_layer_aoi_epsg5253(
@@ -226,3 +265,115 @@ class PolygonAoiMapTool(QgsMapToolEmitPoint):
         for idx, p in enumerate(pts):
             self.rubber_band.addPoint(p, idx == len(pts) - 1)
         self.rubber_band.show()
+
+
+class CircleAoiMapTool(QgsMapToolEmitPoint):
+    """
+    Interactive center-and-radius circular AOI selector on the QGIS map canvas.
+    Supports both click-and-drag and two-click (center then perimeter) workflows.
+    Computes a true planar circle in EPSG:5253 meters so Mercator distortion is eliminated.
+    """
+
+    aoiSelected = pyqtSignal(QgsGeometry, QgsCoordinateReferenceSystem)
+    cancelled = pyqtSignal()
+
+    def __init__(self, canvas: QgsMapCanvas):
+        super().__init__(canvas)
+        self.canvas = canvas
+        self.center_pt: Optional[QgsPointXY] = None
+        self.edge_pt: Optional[QgsPointXY] = None
+        self._press_px = None
+        self.is_active_draw = False
+        self.rubber_band = QgsRubberBand(self.canvas, GEOM_POLYGON)
+        self.rubber_band.setStrokeColor(ACCENT_STROKE)
+        self.rubber_band.setFillColor(ACCENT_FILL)
+        self.rubber_band.setWidth(2)
+        self.setCursor(QCursor(CROSS_CURSOR))
+
+    def reset(self) -> None:
+        self.center_pt = None
+        self.edge_pt = None
+        self._press_px = None
+        self.is_active_draw = False
+        self.rubber_band.reset(GEOM_POLYGON)
+
+    def _build_circle_in_canvas_crs(self, center: QgsPointXY, edge: QgsPointXY) -> Optional[QgsGeometry]:
+        canvas_crs = self.canvas.mapSettings().destinationCrs()
+        c5253 = transform_geometry_to_epsg5253(QgsGeometry.fromPointXY(center), canvas_crs)
+        e5253 = transform_geometry_to_epsg5253(QgsGeometry.fromPointXY(edge), canvas_crs)
+        if c5253.isEmpty() or e5253.isEmpty():
+            return None
+        cp = c5253.asPoint()
+        ep = e5253.asPoint()
+        radius_m = math.hypot(ep.x() - cp.x(), ep.y() - cp.y())
+        if radius_m < 1.0:
+            return None
+        circle_5253 = build_metric_circle_epsg5253(cp, radius_m, segments=72)
+        return transform_geometry_from_epsg5253(circle_5253, canvas_crs)
+
+    def _update_band(self) -> None:
+        self.rubber_band.reset(GEOM_POLYGON)
+        if self.center_pt is None or self.edge_pt is None:
+            return
+        geom = self._build_circle_in_canvas_crs(self.center_pt, self.edge_pt)
+        if geom is None or geom.isEmpty():
+            return
+        self.rubber_band.setToGeometry(geom, None)
+        self.rubber_band.show()
+
+    def _finish_circle(self, edge_pt: QgsPointXY) -> None:
+        if self.center_pt is None:
+            return
+        geom = self._build_circle_in_canvas_crs(self.center_pt, edge_pt)
+        self.is_active_draw = False
+        self.center_pt = None
+        self.edge_pt = None
+        self._press_px = None
+        if geom is None or geom.isEmpty():
+            self.reset()
+            return
+        crs = self.canvas.mapSettings().destinationCrs()
+        self.aoiSelected.emit(geom, crs)
+
+    def canvasPressEvent(self, event) -> None:
+        if event.button() == RIGHT_BUTTON:
+            self.reset()
+            self.cancelled.emit()
+            return
+        if event.button() != LEFT_BUTTON:
+            return
+        pt = self.toMapCoordinates(event.pos())
+        if not self.is_active_draw:
+            self.center_pt = pt
+            self.edge_pt = pt
+            self._press_px = event.pos()
+            self.is_active_draw = True
+            self._update_band()
+        else:
+            # Second click completes two-click circle drawing
+            self._finish_circle(pt)
+
+    def canvasMoveEvent(self, event) -> None:
+        if not self.is_active_draw or self.center_pt is None:
+            return
+        self.edge_pt = self.toMapCoordinates(event.pos())
+        self._update_band()
+
+    def canvasReleaseEvent(self, event) -> None:
+        if event.button() != LEFT_BUTTON or not self.is_active_draw or self.center_pt is None:
+            return
+        if self._press_px is not None:
+            dx = event.pos().x() - self._press_px.x()
+            dy = event.pos().y() - self._press_px.y()
+            if math.hypot(dx, dy) >= 6.0:
+                self._finish_circle(self.toMapCoordinates(event.pos()))
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == KEY_ESCAPE:
+            self.reset()
+            self.cancelled.emit()
+
+    def deactivate(self) -> None:
+        self.rubber_band.reset(GEOM_POLYGON)
+        self.is_active_draw = False
+        super().deactivate()

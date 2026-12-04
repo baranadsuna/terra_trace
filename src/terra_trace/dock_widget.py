@@ -59,12 +59,17 @@ from qgis.core import (
     QgsRectangle,
     QgsVectorLayer,
 )
+from qgis.gui import QgsRubberBand
 
 from .aoi_tools import (
+    ACCENT_FILL,
+    ACCENT_STROKE,
     MANDATORY_CRS_AUTHID,
+    CircleAoiMapTool,
     PolygonAoiMapTool,
     RectangleAoiMapTool,
     extract_layer_aoi_epsg5253,
+    transform_geometry_from_epsg5253,
     transform_geometry_to_epsg5253,
 )
 from .extraction_engine import (
@@ -73,7 +78,7 @@ from .extraction_engine import (
     ExtractionSynthesisResult,
     run_extraction_pipeline,
 )
-from .i18n import get_language, set_language, tr
+from .i18n import get_language, tr
 from .layer_exporter import (
     build_aoi_synthesis_layer,
     build_buildings_vector_layer,
@@ -369,6 +374,7 @@ class LivePatchPreviewWidget(QWidget):
         self._patch_extent: Optional[QgsRectangle] = None
         self._buildings: List[ExtractedFeatureRecord] = []
         self._trees: List[ExtractedFeatureRecord] = []
+        self._aoi_geom: Optional[QgsGeometry] = None
         self._badge_text: str = "EPSG:5253 · Ready"
         self._hint_text: str = tr("preview_hint")
 
@@ -381,6 +387,7 @@ class LivePatchPreviewWidget(QWidget):
         self._patch_extent = None
         self._buildings = []
         self._trees = []
+        self._aoi_geom = None
         self._badge_text = "EPSG:5253 · Ready"
         self.update()
 
@@ -389,6 +396,7 @@ class LivePatchPreviewWidget(QWidget):
         patch: SampledPatch,
         buildings: Optional[List[ExtractedFeatureRecord]] = None,
         trees: Optional[List[ExtractedFeatureRecord]] = None,
+        aoi_geom: Optional[QgsGeometry] = None,
     ) -> None:
         rgb_u8 = np.ascontiguousarray(np.clip(patch.rgb * 255.0, 0, 255).astype(np.uint8))
         h, w, _ = rgb_u8.shape
@@ -397,6 +405,7 @@ class LivePatchPreviewWidget(QWidget):
         self._patch_extent = QgsRectangle(patch.extent_5253)
         self._buildings = list(buildings or [])
         self._trees = list(trees or [])
+        self._aoi_geom = QgsGeometry(aoi_geom) if (aoi_geom is not None and not aoi_geom.isEmpty()) else None
         b_cnt = len(self._buildings)
         t_cnt = len(self._trees)
         self._badge_text = f"EPSG:5253 · {patch.gsd_x:.2f} m/px · {b_cnt} bldg · {t_cnt} trees"
@@ -460,6 +469,16 @@ class LivePatchPreviewWidget(QWidget):
             for rec in self._buildings:
                 self._draw_qgs_geom(painter, rec.geometry_5253, map_to_px)
 
+            # Persistent study area boundary overlay (#1A4BE0 cobalt dashed outline)
+            if self._aoi_geom is not None and not self._aoi_geom.isEmpty():
+                aoi_pen = QPen(QColor(26, 75, 224, 240), 1.8)
+                dash_style = getattr(getattr(Qt, "PenStyle", Qt), "DashLine", None)
+                if dash_style is not None:
+                    aoi_pen.setStyle(dash_style)
+                painter.setPen(aoi_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush if hasattr(Qt, "BrushStyle") else 0)
+                self._draw_qgs_geom(painter, self._aoi_geom, map_to_px)
+
             pill_rect = QRectF(10.0, 10.0, min(rect.width() - 20.0, 308.0), 22.0)
             painter.setPen(Qt.PenStyle.NoPen if hasattr(Qt, "PenStyle") else 0)
             painter.setBrush(QColor(15, 23, 42, 215))
@@ -499,7 +518,7 @@ class LivePatchPreviewWidget(QWidget):
 
 
 class TerraTraceDockWidget(QDockWidget):
-    """Main QGIS Studio Dock Widget for TerraTrace v2.0.0."""
+    """Main QGIS Studio Dock Widget for TerraTrace v3.1.0 (100% English)."""
 
     def __init__(self, iface=None, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -509,6 +528,8 @@ class TerraTraceDockWidget(QDockWidget):
         self.last_result: Optional[ExtractionSynthesisResult] = None
         self.rect_tool: Optional[RectangleAoiMapTool] = None
         self.poly_tool: Optional[PolygonAoiMapTool] = None
+        self.circle_tool: Optional[CircleAoiMapTool] = None
+        self.aoi_canvas_band: Optional[QgsRubberBand] = None
 
         self.setObjectName("TerraTraceDockWidget")
         self.setAllowedAreas(DOCK_ALL)
@@ -574,11 +595,6 @@ class TerraTraceDockWidget(QDockWidget):
         brand_col.addLayout(title_row)
         brand_col.addWidget(self.lbl_brand_sub)
         h_lay.addLayout(brand_col, 1)
-
-        self.btn_lang = QPushButton("EN | TR")
-        self.btn_lang.setObjectName("langBtn")
-        self.btn_lang.setMinimumWidth(70)
-        h_lay.addWidget(self.btn_lang)
         root_layout.addWidget(header)
 
         # 2. Studio Tabs
@@ -669,20 +685,26 @@ class TerraTraceDockWidget(QDockWidget):
         self.lbl_aoi_mode.setObjectName("fieldLabel")
         c1.addWidget(self.lbl_aoi_mode)
 
-        tool_grid = QGridLayout()
-        tool_grid.setHorizontalSpacing(8)
-        tool_grid.setVerticalSpacing(6)
+        draw_row = QHBoxLayout()
+        draw_row.setSpacing(6)
         self.btn_draw_rect = QPushButton()
         self.btn_draw_rect.setCheckable(True)
         self.btn_draw_poly = QPushButton()
         self.btn_draw_poly.setCheckable(True)
+        self.btn_draw_circle = QPushButton()
+        self.btn_draw_circle.setCheckable(True)
+        draw_row.addWidget(self.btn_draw_rect, 1)
+        draw_row.addWidget(self.btn_draw_poly, 1)
+        draw_row.addWidget(self.btn_draw_circle, 1)
+        c1.addLayout(draw_row)
+
+        util_row = QHBoxLayout()
+        util_row.setSpacing(6)
         self.btn_use_extent = QPushButton()
         self.btn_clear_aoi = QPushButton()
-        tool_grid.addWidget(self.btn_draw_rect, 0, 0)
-        tool_grid.addWidget(self.btn_draw_poly, 0, 1)
-        tool_grid.addWidget(self.btn_use_extent, 1, 0)
-        tool_grid.addWidget(self.btn_clear_aoi, 1, 1)
-        c1.addLayout(tool_grid)
+        util_row.addWidget(self.btn_use_extent, 1)
+        util_row.addWidget(self.btn_clear_aoi, 1)
+        c1.addLayout(util_row)
 
         self.cmb_aoi_layer = QComboBox()
         self.cmb_aoi_layer.setSizeAdjustPolicy(min_len_policy)
@@ -808,7 +830,7 @@ class TerraTraceDockWidget(QDockWidget):
         self.spn_min_bldg = QDoubleSpinBox()
         self.spn_min_bldg.setRange(4.0, 5000.0)
         self.spn_min_bldg.setDecimals(1)
-        self.spn_min_bldg.setValue(22.0)
+        self.spn_min_bldg.setValue(34.0)
 
         self.lbl_max_bldg = QLabel()
         self.lbl_max_bldg.setObjectName("fieldLabel")
@@ -975,11 +997,11 @@ class TerraTraceDockWidget(QDockWidget):
         self.tabs.addTab(self._wrap_scroll(page), "Telemetry")
 
     def _wire_signals(self) -> None:
-        self.btn_lang.clicked.connect(self._toggle_language)
         self.btn_refresh.clicked.connect(self.refresh_project_layers)
         self.btn_quick_xyz.clicked.connect(self.add_esri_satellite_xyz)
         self.btn_draw_rect.clicked.connect(self.activate_rectangle_tool)
         self.btn_draw_poly.clicked.connect(self.activate_polygon_tool)
+        self.btn_draw_circle.clicked.connect(self.activate_circle_tool)
         self.btn_use_extent.clicked.connect(self.use_canvas_extent_aoi)
         self.btn_clear_aoi.clicked.connect(self.clear_aoi)
         self.cmb_aoi_layer.currentIndexChanged.connect(self._on_vector_aoi_changed)
@@ -995,6 +1017,11 @@ class TerraTraceDockWidget(QDockWidget):
         if proj is not None:
             proj.layersAdded.connect(self._on_project_layers_changed)
             proj.layersRemoved.connect(self._on_project_layers_changed)
+
+        if self.iface is not None and self.iface.mapCanvas() is not None:
+            canvas = self.iface.mapCanvas()
+            if hasattr(canvas, "destinationCrsChanged"):
+                canvas.destinationCrsChanged.connect(self._update_persistent_aoi_overlay)
 
     def _on_auto_gsd_toggled(self, checked: bool) -> None:
         self.spn_gsd.setEnabled(not checked)
@@ -1015,7 +1042,49 @@ class TerraTraceDockWidget(QDockWidget):
         except RuntimeError:
             pass
 
+    def _clear_persistent_aoi_overlay(self) -> None:
+        if self.aoi_canvas_band is not None:
+            try:
+                self.aoi_canvas_band.reset(GEOM_POLYGON)
+                self.aoi_canvas_band.hide()
+            except RuntimeError:
+                self.aoi_canvas_band = None
+
+    def _update_persistent_aoi_overlay(self) -> None:
+        """Render the active EPSG:5253 study area persistently on the live QGIS map canvas."""
+        if self.iface is None or self.iface.mapCanvas() is None:
+            return
+        if self.current_aoi_5253 is None or self.current_aoi_5253.isEmpty():
+            self._clear_persistent_aoi_overlay()
+            return
+        canvas = self.iface.mapCanvas()
+        try:
+            if self.aoi_canvas_band is None:
+                self.aoi_canvas_band = QgsRubberBand(canvas, GEOM_POLYGON)
+                self.aoi_canvas_band.setStrokeColor(ACCENT_STROKE)
+                self.aoi_canvas_band.setFillColor(ACCENT_FILL)
+                self.aoi_canvas_band.setWidth(2.5)
+                dash_style = getattr(getattr(Qt, "PenStyle", Qt), "DashLine", None)
+                if dash_style is not None:
+                    self.aoi_canvas_band.setLineStyle(dash_style)
+            canvas_crs = canvas.mapSettings().destinationCrs()
+            disp_geom = transform_geometry_from_epsg5253(self.current_aoi_5253, canvas_crs)
+            if disp_geom is not None and not disp_geom.isEmpty():
+                self.aoi_canvas_band.setToGeometry(disp_geom, None)
+                self.aoi_canvas_band.show()
+                canvas.refresh()
+        except RuntimeError:
+            self.aoi_canvas_band = None
+
     def disconnect_project_signals(self) -> None:
+        self._clear_persistent_aoi_overlay()
+        if self.iface is not None and self.iface.mapCanvas() is not None:
+            canvas = self.iface.mapCanvas()
+            if hasattr(canvas, "destinationCrsChanged"):
+                try:
+                    canvas.destinationCrsChanged.disconnect(self._update_persistent_aoi_overlay)
+                except (TypeError, RuntimeError):
+                    pass
         proj = QgsProject.instance()
         if proj is not None:
             for sig in (proj.layersAdded, proj.layersRemoved):
@@ -1027,12 +1096,6 @@ class TerraTraceDockWidget(QDockWidget):
     def closeEvent(self, event) -> None:
         self.disconnect_project_signals()
         super().closeEvent(event)
-
-    def _toggle_language(self) -> None:
-        new_lang = "tr" if get_language() == "en" else "en"
-        set_language(new_lang)
-        self.current_lang = new_lang
-        self.retranslate_ui()
 
     def retranslate_ui(self) -> None:
         self.setWindowTitle(tr("dock_title"))
@@ -1048,6 +1111,7 @@ class TerraTraceDockWidget(QDockWidget):
         self.lbl_aoi_mode.setText(tr("lbl_aoi_mode"))
         self.btn_draw_rect.setText(tr("btn_draw_rect"))
         self.btn_draw_poly.setText(tr("btn_draw_poly"))
+        self.btn_draw_circle.setText(tr("btn_draw_circle"))
         self.btn_use_extent.setText(tr("btn_use_extent"))
         self.btn_clear_aoi.setText(tr("btn_clear_aoi"))
         self.chk_selected_only.setText(tr("chk_selected_only"))
@@ -1178,6 +1242,7 @@ class TerraTraceDockWidget(QDockWidget):
             self.rect_tool.aoiSelected.connect(self._on_canvas_aoi_drawn)
             self.rect_tool.cancelled.connect(self._deactivate_custom_tools)
         self.btn_draw_poly.setChecked(False)
+        self.btn_draw_circle.setChecked(False)
         self.btn_draw_rect.setChecked(True)
         canvas.setMapTool(self.rect_tool)
         self.lbl_status.setText(tr("status_drawing_rect"))
@@ -1191,13 +1256,29 @@ class TerraTraceDockWidget(QDockWidget):
             self.poly_tool.aoiSelected.connect(self._on_canvas_aoi_drawn)
             self.poly_tool.cancelled.connect(self._deactivate_custom_tools)
         self.btn_draw_rect.setChecked(False)
+        self.btn_draw_circle.setChecked(False)
         self.btn_draw_poly.setChecked(True)
         canvas.setMapTool(self.poly_tool)
         self.lbl_status.setText(tr("status_drawing_poly"))
 
+    def activate_circle_tool(self) -> None:
+        if self.iface is None or self.iface.mapCanvas() is None:
+            return
+        canvas = self.iface.mapCanvas()
+        if self.circle_tool is None:
+            self.circle_tool = CircleAoiMapTool(canvas)
+            self.circle_tool.aoiSelected.connect(self._on_canvas_aoi_drawn)
+            self.circle_tool.cancelled.connect(self._deactivate_custom_tools)
+        self.btn_draw_rect.setChecked(False)
+        self.btn_draw_poly.setChecked(False)
+        self.btn_draw_circle.setChecked(True)
+        canvas.setMapTool(self.circle_tool)
+        self.lbl_status.setText(tr("status_drawing_circle"))
+
     def _deactivate_custom_tools(self) -> None:
         self.btn_draw_rect.setChecked(False)
         self.btn_draw_poly.setChecked(False)
+        self.btn_draw_circle.setChecked(False)
         if self.iface is not None and hasattr(self.iface, "actionPan"):
             pan = self.iface.actionPan()
             if pan is not None:
@@ -1232,6 +1313,7 @@ class TerraTraceDockWidget(QDockWidget):
         self.current_aoi_5253 = QgsGeometry(geom_5253)
         if geom_5253 is None or geom_5253.isEmpty():
             self.lbl_aoi_summary.setText(tr("aoi_empty"))
+            self._clear_persistent_aoi_overlay()
             return
         area_m2 = geom_5253.area()
         bb = geom_5253.boundingBox()
@@ -1249,6 +1331,8 @@ class TerraTraceDockWidget(QDockWidget):
         self.lbl_aoi_summary.setText(
             f"{MANDATORY_CRS_AUTHID} · {source_label} · {area_str} · {eff_gsd:.2f} m/px"
         )
+        # Keep the selected AOI visibly outlined on the live QGIS map canvas
+        self._update_persistent_aoi_overlay()
 
     def clear_aoi(self) -> None:
         self.current_aoi_5253 = QgsGeometry()
@@ -1256,6 +1340,9 @@ class TerraTraceDockWidget(QDockWidget):
             self.rect_tool.reset()
         if self.poly_tool is not None:
             self.poly_tool.reset()
+        if self.circle_tool is not None:
+            self.circle_tool.reset()
+        self._clear_persistent_aoi_overlay()
         self.cmb_aoi_layer.setCurrentIndex(0)
         self.lbl_aoi_summary.setText(tr("aoi_empty"))
         self.preview_widget.clear_preview()
@@ -1325,7 +1412,7 @@ class TerraTraceDockWidget(QDockWidget):
             aoi_geom_5253=self.current_aoi_5253,
             max_dim=640,
         )
-        self.preview_widget.update_from_patch(patch)
+        self.preview_widget.update_from_patch(patch, aoi_geom=self.current_aoi_5253)
         self.lbl_status.setText(f"Preview sampled · {patch.gsd_x:.2f} m/px · {MANDATORY_CRS_AUTHID}")
 
     def run_full_extraction(self) -> Optional[ExtractionSynthesisResult]:
@@ -1357,6 +1444,7 @@ class TerraTraceDockWidget(QDockWidget):
                     result.preview_patch,
                     buildings=result.buildings,
                     trees=result.trees,
+                    aoi_geom=self.current_aoi_5253,
                 )
 
             self._populate_telemetry(result)
