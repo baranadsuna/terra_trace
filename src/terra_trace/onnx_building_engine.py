@@ -36,7 +36,7 @@ AI_MODEL_CATALOG: Dict[str, Dict[str, object]] = {
         "url": "https://huggingface.co/hotosm/dinov3s-buildings/resolve/main/model.onnx",
         "tile_size": 256,
         "stride": 192,
-        "default_thresh": 0.46,
+        "default_thresh": 0.50,
         "layout": "NCHW",
         "norm": "imagenet",
         "multi_channel_boundary": True,
@@ -132,9 +132,11 @@ def _get_or_load_session(model_id: str, progress_cb: Optional[Callable[[int], No
     model_path = ensure_model_downloaded(model_id, progress_cb=progress_cb)
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    # Cap intra-op threads to physical performance cores so QGIS UI stays smooth
-    cpu_cnt = os.cpu_count() or 4
-    opts.intra_op_num_threads = max(2, min(8, cpu_cnt // 2))
+    opts.enable_cpu_mem_arena = True
+    opts.enable_mem_pattern = True
+    # Use high-throughput physical threads while keeping headroom for QGIS GUI responsiveness
+    cpu_cnt = os.cpu_count() or 8
+    opts.intra_op_num_threads = max(4, min(10, cpu_cnt - 4))
     sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
     _SESSION_CACHE[model_id] = sess
     return sess
@@ -160,9 +162,12 @@ def infer_building_maps(
     rgb_float01: np.ndarray,
     model_id: str = "ai_dinov3",
     progress_cb: Optional[Callable[[int], None]] = None,
+    active_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Run seamless overlapping ONNX sliding-window inference on an (H, W, 3) float32 RGB image in [0, 1].
+    When `active_mask` is provided (e.g. for rotated polygons or circles), tiles lying wholly outside
+    the 24 px border-dilated mask are skipped to save compute without losing edge context.
     Returns (prob_building, prob_boundary), both float32 arrays of shape (H, W) in [0.0, 1.0].
     """
     if model_id not in AI_MODEL_CATALOG:
@@ -185,6 +190,21 @@ def infer_building_maps(
     else:
         padded = rgb_float01
 
+    padded_mask: Optional[np.ndarray] = None
+    if active_mask is not None and active_mask.shape == (h, w):
+        from scipy import ndimage as ndi
+
+        if pad_h > 0 or pad_w > 0:
+            padded_mask = np.pad(
+                active_mask.astype(bool, copy=False),
+                ((0, pad_h), (0, pad_w)),
+                mode="constant",
+                constant_values=False,
+            )
+        else:
+            padded_mask = active_mask.astype(bool, copy=False)
+        padded_mask = ndi.binary_dilation(padded_mask, iterations=24)
+
     ph, pw, _ = padded.shape
     ys = _compute_tile_starts(ph, tile_size, stride)
     xs = _compute_tile_starts(pw, tile_size, stride)
@@ -199,6 +219,15 @@ def infer_building_maps(
 
     for y0 in ys:
         for x0 in xs:
+            if padded_mask is not None and not np.any(
+                padded_mask[y0 : y0 + tile_size, x0 : x0 + tile_size]
+            ):
+                acc_w[y0 : y0 + tile_size, x0 : x0 + tile_size] += win_w
+                done_tiles += 1
+                if progress_cb is not None:
+                    progress_cb(int(100 * done_tiles / max(total_tiles, 1)))
+                continue
+
             patch = padded[y0 : y0 + tile_size, x0 : x0 + tile_size, :].astype(np.float32, copy=False)
             if norm_mode == "imagenet":
                 x_in = (patch - _IMAGENET_MEAN) / _IMAGENET_STD

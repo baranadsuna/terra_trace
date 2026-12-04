@@ -119,7 +119,7 @@ class TerraTraceExtractAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterBoolean(self.AUTO_SCALE_GSD, "Auto-Scale Resolution Across All Zooms", True))
         self.addParameter(QgsProcessingParameterNumber(self.GSD_M, "Sampling Ground Resolution (m/px)", type=_DOUBLE_TYPE, defaultValue=0.35, minValue=0.05, maxValue=5.0))
         self.addParameter(QgsProcessingParameterNumber(self.ROOF_SENSITIVITY, "Building Detection Sensitivity (0.10 - 0.90)", type=_DOUBLE_TYPE, defaultValue=0.52, minValue=0.10, maxValue=0.90))
-        self.addParameter(QgsProcessingParameterNumber(self.MIN_BLDG_AREA, "Minimum Building Footprint Area (m²)", type=_DOUBLE_TYPE, defaultValue=34.0, minValue=2.0, maxValue=5000.0))
+        self.addParameter(QgsProcessingParameterNumber(self.MIN_BLDG_AREA, "Minimum Building Footprint Area (m²)", type=_DOUBLE_TYPE, defaultValue=42.0, minValue=2.0, maxValue=5000.0))
         self.addParameter(QgsProcessingParameterBoolean(self.ORTHOGONALIZE, "Orthogonalize Complex Building Wings", True))
         self.addParameter(QgsProcessingParameterNumber(self.VEG_SENSITIVITY, "Tree Canopy Sensitivity (0.10 - 0.90)", type=_DOUBLE_TYPE, defaultValue=0.52, minValue=0.10, maxValue=0.90))
         self.addParameter(QgsProcessingParameterNumber(self.MIN_CROWN_AREA, "Minimum Tree Crown Area (m²)", type=_DOUBLE_TYPE, defaultValue=3.5, minValue=0.5, maxValue=1000.0))

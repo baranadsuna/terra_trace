@@ -67,7 +67,7 @@ class ExtractionParameters:
     auto_scale_gsd: bool = True
     gsd_m: float = 0.35
     # Building parameters
-    min_bldg_area_m2: float = 34.0
+    min_bldg_area_m2: float = 42.0
     max_bldg_area_m2: float = 35000.0
     roof_sensitivity: float = 0.52              # [0.10, 0.90] higher -> detects subtler roofs
     orthogonalize: bool = True
@@ -1171,8 +1171,8 @@ def _estimate_scene_shadow_profile(
     gsd: float,
 ) -> Tuple[np.ndarray, float, float, float, bool]:
     """
-    Estimate the scene's non-vegetation cast-shadow mask and dominant solar cast-shadow
-    direction (dx_col, dy_row) from high-confidence building roofs.
+    Estimate the scene's non-vegetation cast-shadow mask (excluding tree canopy shadows)
+    and dominant solar cast-shadow direction (dx_col, dy_row) from high-confidence building roofs.
     Returns (is_shadow, shadow_t, sdx, sdy, scene_has_shadows).
     """
     valid_lum = lum[aoi_mask]
@@ -1180,10 +1180,16 @@ def _estimate_scene_shadow_profile(
         return np.zeros_like(aoi_mask, dtype=bool), 0.16, 0.0, -1.0, False
 
     shadow_t = float(np.clip(np.percentile(valid_lum, 16.0), 0.10, 0.27))
-    is_shadow = (lum <= shadow_t) & (veg_index < 0.36) & aoi_mask
+    near_trees = ndi.binary_dilation(
+        veg_index >= 0.36,
+        iterations=max(2, int(round(1.8 / max(gsd, 0.1)))),
+    )
+    is_shadow = (lum <= shadow_t) & (veg_index < 0.32) & (~near_trees) & aoi_mask
+    if np.count_nonzero(is_shadow) < 24:
+        is_shadow = (lum <= shadow_t) & (veg_index < 0.36) & aoi_mask
 
     strong_roof = (prob_bldg >= 0.82) & aoi_mask & (veg_index < 0.45)
-    if np.count_nonzero(strong_roof) < 64 or np.count_nonzero(is_shadow) < 32:
+    if np.count_nonzero(strong_roof) < 64 or np.count_nonzero(is_shadow) < 24:
         return is_shadow, shadow_t, 0.0, -1.0, False
 
     h, w = lum.shape
@@ -1251,7 +1257,7 @@ def _is_verified_3d_building(
         return True
 
     h, w = labels.shape
-    pad = max(4, int(round(6.0 / max(gsd, 0.1))))
+    pad = max(4, int(round(7.5 / max(gsd, 0.1))))
     y0 = max(0, sl[0].start - pad)
     y1 = min(h, sl[0].stop + pad)
     x0 = max(0, sl[1].start - pad)
@@ -1273,12 +1279,26 @@ def _is_verified_3d_building(
     p90_p = float(np.percentile(obj_probs, 90.0)) if obj_probs.size > 4 else mean_p
     roof_lum_std = float(np.std(sub_lum[obj_m]))
 
-    # 1. Strict gate for small objects (< 75 m²): eliminate benches, trash bins, kiosks, parked cars
-    if area_raw < 75.0:
-        if mean_p < 0.72 or p90_p < 0.86 or raw_rect < 0.54:
+    # 1. Strict gate for small objects (< 85 m²): eliminate benches, trash bins, kiosks, parked cars
+    if area_raw < 85.0:
+        if mean_p < 0.74 or p90_p < 0.87 or raw_rect < 0.56:
             return False
 
+    park_ring = (
+        ndi.binary_dilation(obj_m, iterations=max(4, int(round(6.5 / max(gsd, 0.1)))))
+        & (~sub_fg)
+        & sub_aoi
+    )
+    n_park = int(np.count_nonzero(park_ring))
+    park_veg_frac = (
+        float(np.count_nonzero((sub_veg >= 0.34) & park_ring)) / float(n_park)
+        if n_park >= 16
+        else 0.0
+    )
+
     if not scene_has_shadows:
+        if area_raw < 160.0 and park_veg_frac >= 0.38 and (mean_p < 0.84 or p90_p < 0.93):
+            return False
         return True
 
     # 2. Compute directional cast-shadow coverage along scene sun-cast vector (sdx, sdy)
@@ -1310,13 +1330,10 @@ def _is_verified_3d_building(
         else -1.0
     )
 
-    park_ring = ndi.binary_dilation(obj_m, iterations=max(4, int(round(5.0 / max(gsd, 0.1))))) & (~sub_fg) & sub_aoi
-    n_park = int(np.count_nonzero(park_ring))
-    park_veg_frac = (
-        float(np.count_nonzero((sub_veg >= 0.34) & park_ring)) / float(n_park)
-        if n_park >= 16
-        else 0.0
-    )
+    # Reject park gazebos, pergolas, and playground pads embedded in tree canopy
+    if area_raw < 160.0 and park_veg_frac >= 0.38:
+        if mean_p < 0.84 or p90_p < 0.93 or (dir_sh_frac >= 0.0 and dir_sh_frac < 0.08):
+            return False
 
     # Small object (< 85 m²) with zero cast shadow in a sunlit scene -> street furniture / kiosk / vehicle
     if area_raw < 85.0 and dir_sh_frac >= 0.0:
@@ -1327,7 +1344,7 @@ def _is_verified_3d_building(
     # Virtually ZERO directional cast shadow AND ZERO perimeter shadow in a sunlit scene,
     # coupled with flat smooth uniform surface (low internal relief) or park surroundings.
     if dir_sh_frac >= 0.0 and dir_sh_frac < 0.040 and (ring_sh_frac < 0.0 or ring_sh_frac < 0.048):
-        if roof_lum_std < 0.115 or park_veg_frac >= 0.22 or mean_p < 0.90:
+        if roof_lum_std < 0.115 or park_veg_frac >= 0.20 or mean_p < 0.90:
             return False
 
     return True
@@ -1444,62 +1461,198 @@ def _split_pinched_building_components(
     return out
 
 
-def _partition_attached_row_block(
-    reg_geom: QgsGeometry,
+def _fit_rectilinear_cad_polygon(
+    labels: np.ndarray,
+    lbl: int,
+    sl: Optional[Tuple[slice, slice]],
+    raw_geom: QgsGeometry,
+    patch: SampledPatch,
+    grid_angle: float,
+    grid_strength: float,
+    gsd: float,
+) -> Optional[Tuple[QgsGeometry, float, float]]:
+    """
+    Reconstruct an irregular / L-shaped / stepped detached building mask on an
+    orientation-locked metric CAD grid (1.10 m cells) so outer facades are crisp 90-deg
+    architectural segments without raster stair-stepping or wavy contour bulges.
+    Automatically preserves genuinely curved street-corner blocks when a chord
+    polygon matches the raw footprint substantially better (+0.07 IoU).
+    """
+    if sl is None or raw_geom is None or raw_geom.isEmpty():
+        return None
+    sub_mask = labels[sl] == lbl
+    ry, rx = np.where(sub_mask)
+    if rx.size < 9:
+        return None
+
+    obb_res = raw_geom.orientedMinimumBoundingBox()
+    obb_geom = obb_res[0]
+    obb_angle_cw = float(obb_res[2] or 0.0)
+    theta = (90.0 - obb_angle_cw) % 90.0
+    if obb_geom is not None and not obb_geom.isEmpty():
+        obb_poly = _largest_polygon_rings(obb_geom)
+        if obb_poly and len(obb_poly[0]) >= 3:
+            p0, p1 = obb_poly[0][0], obb_poly[0][1]
+            ex, ey = float(p1.x() - p0.x()), float(p1.y() - p0.y())
+            if math.hypot(ex, ey) > 1e-6:
+                theta = math.degrees(math.atan2(ey, ex)) % 90.0
+
+    if grid_strength >= 0.12 and _angular_diff_mod90(theta, grid_angle) <= 14.0:
+        theta = grid_angle
+
+    gt = patch.geotransform
+    gy_idx = ry + sl[0].start
+    gx_idx = rx + sl[1].start
+    px_x = gt[0] + (gx_idx.astype(np.float64) + 0.5) * gt[1] + (gy_idx.astype(np.float64) + 0.5) * gt[2]
+    px_y = gt[3] + (gx_idx.astype(np.float64) + 0.5) * gt[4] + (gy_idx.astype(np.float64) + 0.5) * gt[5]
+
+    cent = raw_geom.centroid().asPoint()
+    cx, cy = float(cent.x()), float(cent.y())
+    rad = math.radians(theta)
+    ux, uy = math.cos(rad), math.sin(rad)
+    vx, vy = -math.sin(rad), math.cos(rad)
+
+    dx = px_x - cx
+    dy = px_y - cy
+    u = dx * ux + dy * uy
+    v = dx * vx + dy * vy
+
+    cell_m = max(1.10, min(2.4, gsd * 2.4))
+    u0 = float(np.min(u)) - cell_m
+    v_max = float(np.max(v)) + cell_m
+    gw = int(math.ceil((float(np.max(u)) - u0 + cell_m) / cell_m))
+    gh = int(math.ceil((v_max - float(np.min(v)) + cell_m) / cell_m))
+    if gw < 3 or gh < 3 or gw > 512 or gh > 512:
+        return None
+
+    ix = np.clip(np.floor((u - u0) / cell_m).astype(np.int32), 0, gw - 1)
+    iy = np.clip(np.floor((v_max - v) / cell_m).astype(np.int32), 0, gh - 1)
+    grid = np.zeros((gh, gw), dtype=bool)
+    grid[iy, ix] = True
+
+    grid = ndi.binary_closing(grid, structure=np.ones((2, 2), dtype=bool))
+    grid = ndi.binary_fill_holes(grid)
+    opened = ndi.binary_opening(grid, structure=np.ones((2, 2), dtype=bool))
+    if np.any(opened):
+        grid = opened
+
+    local_gt = (u0, cell_m, 0.0, v_max, 0.0, -cell_m)
+    local_polys = _polygonize_label_array(grid.astype(np.int32), local_gt)
+    if not local_polys:
+        return None
+
+    best_local = max((g for _, g in local_polys), key=lambda g: g.area())
+    best_simp = _sanitize_to_single_polygon(best_local.simplify(0.25))
+    rings = _largest_polygon_rings(best_simp if best_simp is not None else best_local)
+    if not rings:
+        return None
+
+    world_rings: List[List[QgsPointXY]] = []
+    for ring in rings:
+        w_ring = [QgsPointXY(cx + p.x() * ux + p.y() * vx, cy + p.x() * uy + p.y() * vy) for p in ring]
+        if len(w_ring) >= 4:
+            if w_ring[0].x() != w_ring[-1].x() or w_ring[0].y() != w_ring[-1].y():
+                w_ring.append(QgsPointXY(w_ring[0].x(), w_ring[0].y()))
+            world_rings.append(w_ring)
+
+    cad_geom = _sanitize_to_single_polygon(QgsGeometry.fromPolygonXY(world_rings)) if world_rings else None
+    if cad_geom is None or cad_geom.area() < 0.55 * raw_geom.area():
+        return None
+
+    def _iou(a: QgsGeometry, b: QgsGeometry) -> float:
+        inter = a.intersection(b)
+        ia = inter.area() if (inter is not None and not inter.isEmpty()) else 0.0
+        ua = max(a.area() + b.area() - ia, 1e-6)
+        return ia / ua
+
+    cad_iou = _iou(cad_geom, raw_geom)
+    chord_simp = _sanitize_to_single_polygon(raw_geom.simplify(0.95))
+    chosen = cad_geom
+    if chord_simp is not None and chord_simp.area() >= 0.70 * raw_geom.area():
+        if _iou(chord_simp, raw_geom) >= cad_iou + 0.07:
+            chosen = chord_simp
+
+    c_obb = chosen.orientedMinimumBoundingBox()
+    rect_score = min(1.0, chosen.area() / max(float(c_obb[1] or chosen.area()), 1e-6))
+    return chosen, rect_score, theta
+
+
+def _partition_and_rectilinearize_row_block(
+    raw_geom: QgsGeometry,
     lbl: int,
     sl: Optional[Tuple[slice, slice]],
     labels: np.ndarray,
     patch: SampledPatch,
     prob_edge: np.ndarray,
     lum: np.ndarray,
+    grid_angle: float,
+    grid_strength: float,
     gsd: float,
     min_bldg_area_m2: float,
-) -> List[QgsGeometry]:
+) -> Optional[List[Tuple[QgsGeometry, float]]]:
     """
     Detect true party-wall boundaries inside contiguous attached row-house blocks
-    (bitisik nizam) using 4 measured image cues along the block's principal long axis:
-      1. Transverse Sobel luminance gradient |dI/du| (parapet shadows / roof height steps)
-      2. Longitudinal RGB albedo step ||mean_rgb(u+d) - mean_rgb(u-d)|| (unit roof material change)
-      3. DINOv3 boundary-channel seam probability P_edge(u)
-      4. Side-wall facade stagger / notch depth
-    Returns a list of flush-touching individual unit polygons sharing exact dividing walls
-    (or [reg_geom] unchanged for single uniform halls/warehouses/standalone buildings).
+    (bitisik nizam) using percentile-preserved longitudinal cues:
+      1. 85th-percentile transverse luminance gradient (parapet/elevation shadows)
+      2. Longitudinal RGB roof-albedo jump
+      3. 85th-percentile DINOv3 boundary seam probability
+      4. Side-wall facade indentation notch
+    For narrow residential attached rows (short_side <= 16.8 m and L/W >= 2.35),
+    completes missing internal bays snapped to strongest gradient stations, then emits
+    flush-touching straight-walled 4-corner unit rectangles sharing exact party walls.
+    Wide commercial/school halls (short_side > 16.8 m or L/W < 2.35) are NEVER cadence-split.
+    Returns list of (unit_geom_5253, theta_deg) or None if standard regularization should run.
     """
-    area = reg_geom.area()
-    if sl is None or area < 360.0:
-        return [reg_geom]
+    area = raw_geom.area()
+    if sl is None or area < 340.0:
+        return None
 
-    obb_res = reg_geom.orientedMinimumBoundingBox()
+    obb_res = raw_geom.orientedMinimumBoundingBox()
     obb_geom = obb_res[0]
+    obb_area = max(float(obb_res[1] or area), 1e-6)
     obb_w = float(obb_res[3] or 1.0)
     obb_h = float(obb_res[4] or 1.0)
+    raw_rect = min(1.0, area / obb_area)
     long_side = max(obb_w, obb_h)
     short_side = min(obb_w, obb_h)
-    if long_side < 23.0 or short_side < 6.0 or short_side > 30.0 or (long_side / max(short_side, 0.1)) < 1.50:
-        return [reg_geom]
+    aspect = long_side / max(short_side, 0.1)
+    if long_side < 23.0 or short_side < 7.0 or short_side > 24.0 or aspect < 1.65:
+        return None
 
     obb_rings = _largest_polygon_rings(obb_geom)
     if not obb_rings or len(obb_rings[0]) < 4:
-        return [reg_geom]
+        return None
 
-    # Pick unit vector (ux, uy) along the LONG axis of the OBB
     p0, p1, p2 = obb_rings[0][0], obb_rings[0][1], obb_rings[0][2]
     e1x, e1y = float(p1.x() - p0.x()), float(p1.y() - p0.y())
     e2x, e2y = float(p2.x() - p1.x()), float(p2.y() - p1.y())
-    l1 = math.hypot(e1x, e1y)
-    l2 = math.hypot(e2x, e2y)
+    l1, l2 = math.hypot(e1x, e1y), math.hypot(e2x, e2y)
     if l1 >= l2 and l1 > 1e-6:
-        ux, uy = e1x / l1, e1y / l1
+        ang_u = math.degrees(math.atan2(e1y, e1x)) % 180.0
     elif l2 > 1e-6:
-        ux, uy = e2x / l2, e2y / l2
+        ang_u = math.degrees(math.atan2(e2y, e2x)) % 180.0
     else:
-        return [reg_geom]
+        return None
+
+    # Snap long axis cleanly to dominant neighborhood street grid when tightly compatible
+    if grid_strength >= 0.12:
+        cand_a = grid_angle % 180.0
+        cand_b = (grid_angle + 90.0) % 180.0
+        da = min(abs(ang_u - cand_a), 180.0 - abs(ang_u - cand_a))
+        db = min(abs(ang_u - cand_b), 180.0 - abs(ang_u - cand_b))
+        if da <= db and da <= 14.0:
+            ang_u = cand_a
+        elif db < da and db <= 14.0:
+            ang_u = cand_b
+
+    rad = math.radians(ang_u)
+    ux, uy = math.cos(rad), math.sin(rad)
     vx, vy = -uy, ux
 
     sub_mask = labels[sl] == lbl
     ry, rx = np.where(sub_mask)
-    if rx.size < 40:
-        return [reg_geom]
+    if rx.size < 45:
+        return None
 
     gy_idx = ry + sl[0].start
     gx_idx = rx + sl[1].start
@@ -1507,55 +1660,52 @@ def _partition_attached_row_block(
     px_x = gt[0] + (gx_idx.astype(np.float64) + 0.5) * gt[1] + (gy_idx.astype(np.float64) + 0.5) * gt[2]
     px_y = gt[3] + (gx_idx.astype(np.float64) + 0.5) * gt[4] + (gy_idx.astype(np.float64) + 0.5) * gt[5]
 
-    cent = reg_geom.centroid().asPoint()
+    cent = raw_geom.centroid().asPoint()
     cx, cy = float(cent.x()), float(cent.y())
     dx = px_x - cx
     dy = px_y - cy
     u_coords = dx * ux + dy * uy
     v_coords = dx * vx + dy * vy
 
-    u_min = float(np.min(u_coords))
-    u_max = float(np.max(u_coords))
+    u_min = float(np.percentile(u_coords, 1.5))
+    u_max = float(np.percentile(u_coords, 98.5))
     span_u = u_max - u_min
     if span_u < 22.0:
-        return [reg_geom]
+        return None
 
-    # Compute image gradients projected strictly along longitudinal axis u (detects transverse party walls!)
     sub_lum = lum[sl]
     gl_x = ndi.sobel(sub_lum, axis=1) / 8.0
     gl_y = -ndi.sobel(sub_lum, axis=0) / 8.0
     grad_u = np.abs(gl_x[ry, rx] * ux + gl_y[ry, rx] * uy)
     p_edge_vals = prob_edge[sl][ry, rx]
-    rgb_vals = patch.rgb[sl][ry, rx, :]  # (N, 3)
+    rgb_vals = patch.rgb[sl][ry, rx, :]
 
-    step_m = 0.70
-    n_bins = max(16, int(round(span_u / step_m)))
+    step_m = 0.65
+    n_bins = max(20, int(round(span_u / step_m)))
     bin_w = span_u / float(n_bins)
-    b_idx = np.clip(((u_coords - u_min) / bin_w).astype(np.int32), 0, n_bins - 1)
+    b_idx = np.clip(np.floor((u_coords - u_min) / bin_w).astype(np.int32), 0, n_bins - 1)
 
     counts = np.bincount(b_idx, minlength=n_bins).astype(np.float32)
-    valid_b = counts >= max(3.0, 0.25 * (short_side / max(gsd, 0.1)))
+    valid_b = counts >= max(3.0, 0.22 * (short_side / max(gsd, 0.1)))
 
-    edge_prof = np.zeros(n_bins, dtype=np.float32)
-    seam_prof = np.zeros(n_bins, dtype=np.float32)
+    edge_p85 = np.zeros(n_bins, dtype=np.float32)
+    seam_p85 = np.zeros(n_bins, dtype=np.float32)
     rgb_prof = np.zeros((n_bins, 3), dtype=np.float32)
     width_prof = np.zeros(n_bins, dtype=np.float32)
 
-    np.add.at(edge_prof, b_idx, grad_u)
-    np.add.at(seam_prof, b_idx, p_edge_vals)
     for c_i in range(3):
         np.add.at(rgb_prof[:, c_i], b_idx, rgb_vals[:, c_i])
-
     nz = counts > 0
-    edge_prof[nz] /= counts[nz]
-    seam_prof[nz] /= counts[nz]
     rgb_prof[nz, :] /= counts[nz, None]
+
     for bi in range(n_bins):
         if counts[bi] >= 3:
-            vs = v_coords[b_idx == bi]
-            width_prof[bi] = float(np.max(vs) - np.min(vs))
+            m = b_idx == bi
+            edge_p85[bi] = float(np.percentile(grad_u[m], 85.0))
+            seam_p85[bi] = float(np.percentile(p_edge_vals[m], 85.0))
+            vs = v_coords[m]
+            width_prof[bi] = float(np.percentile(vs, 96.0) - np.percentile(vs, 4.0))
 
-    # Longitudinal RGB albedo step across a 2.5 m window left vs right
     win_b = max(2, int(round(2.5 / bin_w)))
     color_step = np.zeros(n_bins, dtype=np.float32)
     for bi in range(win_b, n_bins - win_b):
@@ -1564,33 +1714,25 @@ def _partition_attached_row_block(
             r_rgb = np.mean(rgb_prof[bi + 1 : bi + 1 + win_b, :], axis=0)
             color_step[bi] = float(np.linalg.norm(r_rgb - l_rgb))
 
-    # Facade indentation / width notch relative to local max width
     max_w = max(float(np.percentile(width_prof[valid_b], 90.0)) if np.any(valid_b) else short_side, 1.0)
     width_notch = np.clip((max_w - width_prof) / max_w, 0.0, 1.0)
 
-    # Combine real physical cues against absolute thresholds (single uniform roof -> score ~ 0!)
     wall_score = (
-        0.35 * np.clip((edge_prof - 0.040) / 0.11, 0.0, 1.0)
-        + 0.30 * np.clip((color_step - 0.045) / 0.14, 0.0, 1.0)
-        + 0.25 * np.clip((seam_prof - 0.022) / 0.095, 0.0, 1.0)
+        0.38 * np.clip((edge_p85 - 0.055) / 0.13, 0.0, 1.0)
+        + 0.27 * np.clip((color_step - 0.042) / 0.13, 0.0, 1.0)
+        + 0.25 * np.clip((seam_p85 - 0.032) / 0.105, 0.0, 1.0)
         + 0.10 * np.clip(width_notch / 0.18, 0.0, 1.0)
     )
-    wall_score = ndi.gaussian_filter1d(wall_score, sigma=1.1)
+    wall_score = ndi.gaussian_filter1d(wall_score, sigma=1.0)
 
-    # Search for party-wall peaks at least 7.5 m from block ends and >= 8.2 m apart
     margin_b = max(3, int(round(7.5 / bin_w)))
-    min_sep_b = max(4, int(round(8.2 / bin_w)))
-    if n_bins <= 2 * margin_b + 1:
-        return [reg_geom]
-
+    min_sep_b = max(4, int(round(8.5 / bin_w)))
     cand_peaks: List[Tuple[float, int]] = []
-    for bi in range(margin_b, n_bins - margin_b):
-        sc = float(wall_score[bi])
-        if sc >= 0.34 and sc >= float(wall_score[bi - 1]) and sc >= float(wall_score[bi + 1]):
-            cand_peaks.append((sc, bi))
-
-    if not cand_peaks:
-        return [reg_geom]
+    if n_bins > 2 * margin_b + 1:
+        for bi in range(margin_b, n_bins - margin_b):
+            sc = float(wall_score[bi])
+            if sc >= 0.24 and sc >= float(wall_score[bi - 1]) and sc >= float(wall_score[bi + 1]):
+                cand_peaks.append((sc, bi))
 
     cand_peaks.sort(key=lambda t: t[0], reverse=True)
     selected_bins: List[int] = []
@@ -1599,29 +1741,75 @@ def _partition_attached_row_block(
             selected_bins.append(bi)
     selected_bins.sort()
 
-    if not selected_bins:
-        return [reg_geom]
+    cuts = [u_min + (bi + 0.5) * bin_w for bi in selected_bins]
 
-    # Slice the contiguous block cleanly into flush-touching unit polygons along u = u_cut
-    cut_us = [u_min - 5.0] + [u_min + (bi + 0.5) * bin_w for bi in selected_bins] + [u_max + 5.0]
-    v_pad = max(short_side * 1.5, 40.0)
-    unit_polys: List[QgsGeometry] = []
-    for i in range(len(cut_us) - 1):
-        ua, ub = cut_us[i], cut_us[i + 1]
+    # Residential cadence completion strictly for narrow/medium-depth attached row houses (not wide commercial halls)
+    if short_side <= 18.5 and aspect >= 2.35:
+        anchors = [u_min] + list(cuts) + [u_max]
+        filled_cuts = list(cuts)
+        win_search_m = 2.2
+        for idx_a in range(len(anchors) - 1):
+            ua, ub = anchors[idx_a], anchors[idx_a + 1]
+            iv_len = ub - ua
+            if iv_len >= 21.0:
+                n_units = max(2, int(round(iv_len / 11.5)))
+                for k in range(1, n_units):
+                    u_nom = ua + k * (iv_len / float(n_units))
+                    if (u_nom - u_min) < 7.5 or (u_max - u_nom) < 7.5:
+                        continue
+                    b_lo = max(margin_b, int(math.floor((u_nom - win_search_m - u_min) / bin_w)))
+                    b_hi = min(n_bins - margin_b - 1, int(math.ceil((u_nom + win_search_m - u_min) / bin_w)))
+                    if b_hi >= b_lo:
+                        best_bi = b_lo + int(np.argmax(wall_score[b_lo : b_hi + 1]))
+                        u_cand = u_min + (best_bi + 0.5) * bin_w
+                    else:
+                        u_cand = u_nom
+                    if all(abs(u_cand - ex) >= 7.5 for ex in filled_cuts):
+                        filled_cuts.append(u_cand)
+        cuts = sorted(filled_cuts)
+
+    # Preserve L/U/T compound footprints if no party-wall splits were found on a low-rectangularity block
+    if not cuts and raw_rect < 0.72:
+        return None
+
+    # Emit crisp flush-touching straight-facade 4-corner unit rectangles
+    v_lo_med, v_hi_med = np.percentile(v_coords, [3.0, 97.0])
+    v_lo_med = float(v_lo_med)
+    v_hi_med = float(v_hi_med)
+    boundaries = [u_min] + cuts + [u_max]
+    unit_out: List[Tuple[QgsGeometry, float]] = []
+    theta_mod90 = ang_u % 90.0
+
+    for i in range(len(boundaries) - 1):
+        ua, ub = boundaries[i], boundaries[i + 1]
+        in_unit = (u_coords >= ua) & (u_coords <= ub)
+        if np.count_nonzero(in_unit) >= 12:
+            v_lo_k, v_hi_k = np.percentile(v_coords[in_unit], [4.0, 96.0])
+            v_lo_k = float(v_lo_k)
+            v_hi_k = float(v_hi_k)
+            if abs(v_lo_k - v_lo_med) <= 1.5:
+                v_lo_k = v_lo_med
+            if abs(v_hi_k - v_hi_med) <= 1.5:
+                v_hi_k = v_hi_med
+        else:
+            v_lo_k, v_hi_k = v_lo_med, v_hi_med
+
+        if (v_hi_k - v_lo_k) < 4.5 or (ub - ua) < 4.5:
+            continue
+
         corners = [
-            (ua, -v_pad),
-            (ub, -v_pad),
-            (ub, v_pad),
-            (ua, v_pad),
+            (ua, v_lo_k),
+            (ub, v_lo_k),
+            (ub, v_hi_k),
+            (ua, v_hi_k),
         ]
         ring = [QgsPointXY(cx + cu * ux + cv * vx, cy + cu * uy + cv * vy) for cu, cv in corners]
         ring.append(QgsPointXY(ring[0].x(), ring[0].y()))
-        slab = QgsGeometry.fromPolygonXY([ring])
-        piece = _sanitize_to_single_polygon(reg_geom.intersection(slab))
-        if piece is not None and piece.area() >= min_bldg_area_m2:
-            unit_polys.append(piece)
+        u_geom = _sanitize_to_single_polygon(QgsGeometry.fromPolygonXY([ring]))
+        if u_geom is not None and u_geom.area() >= min_bldg_area_m2:
+            unit_out.append((u_geom, theta_mod90))
 
-    return unit_polys if len(unit_polys) >= 2 else [reg_geom]
+    return unit_out if unit_out else None
 
 
 def _extract_buildings_from_ai_patch(
@@ -1635,9 +1823,10 @@ def _extract_buildings_from_ai_patch(
     """
     Deep-learning ONNX building footprint segmentation (HOTOSM DINOv3-S/16 + UPerNet
     or GeoBase U-Net) with:
-      1. Alley / shadow-crevice / boundary-seam separation for close detached buildings
-      2. Directional cast-shadow 3D elevation verification (rejects sports courts, benches, trash bins)
-      3. Smart Architectural regularization & attached row-house party-wall partitioning
+      1. Active-mask tile skipping + boundary-carved foreground + shadow-backed concrete roof recovery
+      2. Alley / tree / seam carving + pinch-neck splitting for close detached buildings
+      3. Tree-shadow-immune directional 3D elevation & park-canopy verification
+      4. Straight-facade row-house party-wall synthesis + rectilinear CAD regularization
     All geometries are strictly single-part EPSG:5253 polygons.
     """
     model_id = params.engine_mode if params.engine_mode in AI_MODEL_CATALOG else "ai_dinov3"
@@ -1650,6 +1839,7 @@ def _extract_buildings_from_ai_patch(
             patch.rgb,
             model_id=model_id,
             progress_cb=progress_cb,
+            active_mask=patch.aoi_mask,
         )
     except Exception as exc:
         log_warning(f"ONNX AI inference failed ({exc}); falling back to spectral OBIA engine.")
@@ -1673,8 +1863,25 @@ def _extract_buildings_from_ai_patch(
         lum, veg_index, patch.aoi_mask, prob_bldg, gsd
     )
 
+    has_boundary = bool(spec.get("multi_channel_boundary", False)) and float(prob_edge.max()) > 0.02
+    net_prob = np.clip(prob_bldg - (1.25 * prob_edge if has_boundary else 0.0), 0.0, 1.0)
+
+    # Recover bright neutral grey / concrete / solar-paneled apartment roofs backed by cast shadows
+    if scene_has_shadows:
+        loc_mean = ndi.uniform_filter(lum, size=3)
+        loc_sq = ndi.uniform_filter(lum * lum, size=3)
+        loc_std = np.sqrt(np.maximum(loc_sq - loc_mean * loc_mean, 0.0))
+        shadow_backed = _project_shadow_backed_roofs(
+            is_shadow, lum, veg_index, shadow_t, gsd, -sdx, -sdy, patch.aoi_mask
+        )
+        concrete_cand = (
+            shadow_backed
+            * ((prob_bldg >= 0.22) & (veg_index < 0.22) & (lum >= max(0.52, shadow_t * 2.4)) & (loc_std < 0.11)).astype(np.float32)
+        )
+        net_prob = np.maximum(net_prob, 0.78 * concrete_cand)
+
     # Strict foreground mask inside AOI: carve narrow dark alleys, trees, and strong AI boundary seams
-    fg = (prob_bldg >= thresh) & patch.aoi_mask & (veg_index < 0.54)
+    fg = (net_prob >= thresh) & patch.aoi_mask & (veg_index < 0.52)
     alley_gap = (lum < shadow_t * 1.06) & (prob_bldg < 0.85) & (veg_index < 0.35)
     tree_gap = (veg_index >= 0.44) & (prob_bldg < 0.86)
     seam_cut = (prob_edge >= 0.115) & (prob_bldg < 0.82)
@@ -1683,17 +1890,15 @@ def _extract_buildings_from_ai_patch(
     if not np.any(fg):
         return [], model_id
 
-    has_boundary = bool(spec.get("multi_channel_boundary", False)) and float(prob_edge.max()) > 0.02
-
     if has_boundary:
         # HOTOSM DINOv3 boundary-carved instance separation
-        core_score = np.clip(prob_bldg - 4.20 * prob_edge, 0.0, 1.0)
+        core_score = np.clip(net_prob - 3.40 * prob_edge, 0.0, 1.0)
         edt_m = ndi.distance_transform_edt(fg) * gsd
         max_edt = max(float(edt_m.max()), 1.0)
         elev = (0.76 * core_score + 0.24 * np.clip(edt_m / max_edt, 0.0, 1.0)) * fg
 
-        seed_t = float(np.clip(thresh + 0.16, 0.56, 0.80))
-        seed_mask = fg & (core_score >= seed_t) & (prob_edge < 0.080)
+        seed_t = float(np.clip(thresh + 0.14, 0.56, 0.80))
+        seed_mask = fg & (core_score >= seed_t) & (prob_edge < 0.085)
         if gsd < 0.50:
             seed_mask = ndi.binary_opening(seed_mask, structure=np.ones((3, 3), dtype=bool))
         elif gsd < 0.65:
@@ -1739,7 +1944,7 @@ def _extract_buildings_from_ai_patch(
             labels, prob_bldg, prob_edge, gsd, params.min_bldg_area_m2
         )
     else:
-        labels = _split_touching_roof_blobs(fg, prob_bldg, thresh, gsd, params.min_bldg_area_m2)
+        labels = _split_touching_roof_blobs(fg, net_prob, thresh, gsd, params.min_bldg_area_m2)
 
     if int(labels.max()) == 0:
         return [], model_id
@@ -1756,7 +1961,7 @@ def _extract_buildings_from_ai_patch(
 
     obj_slices = ndi.find_objects(labels)
     present_lbls = [lbl for lbl, _ in raw_polys]
-    mean_probs = ndi.mean(prob_bldg, labels=labels, index=present_lbls)
+    mean_probs = ndi.mean(np.maximum(prob_bldg, net_prob), labels=labels, index=present_lbls)
 
     records: List[ExtractedFeatureRecord] = []
     next_id = start_id
@@ -1772,7 +1977,7 @@ def _extract_buildings_from_ai_patch(
         sl = obj_slices[lbl - 1] if 0 <= (lbl - 1) < len(obj_slices) else None
         p_val = float(mean_p) if np.isfinite(mean_p) else 0.75
 
-        # Strictly verify real elevated 3D building (rejects sports courts, benches, trash bins)
+        # Strictly verify real elevated 3D building (rejects sports courts, park pads, benches, trash bins)
         if not _is_verified_3d_building(
             lbl=lbl,
             sl=sl,
@@ -1793,55 +1998,69 @@ def _extract_buildings_from_ai_patch(
         ):
             continue
 
-        if params.footprint_mode == "compact_quad":
-            if sl is None:
-                continue
-            fitted = fit_compact_building_quad(
-                labels, lbl, sl, raw_geom, patch, grid_angle, grid_strength, params, ai_precision=True
+        unit_pairs: List[Tuple[QgsGeometry, float]] = []
+
+        if params.footprint_mode in ("smart_architectural", "compact_quad"):
+            row_units = _partition_and_rectilinearize_row_block(
+                raw_geom=raw_geom,
+                lbl=lbl,
+                sl=sl,
+                labels=labels,
+                patch=patch,
+                prob_edge=prob_edge,
+                lum=lum,
+                grid_angle=grid_angle,
+                grid_strength=grid_strength,
+                gsd=gsd,
+                min_bldg_area_m2=params.min_bldg_area_m2,
             )
-            if fitted is None:
-                continue
-            reg_geom, rect_score, angle_deg = fitted
-        elif params.footprint_mode == "smart_architectural":
-            if raw_rect >= 0.72 and sl is not None:
+            if row_units:
+                unit_pairs = row_units
+
+        if not unit_pairs:
+            if params.footprint_mode == "compact_quad":
+                if sl is None:
+                    continue
                 fitted = fit_compact_building_quad(
                     labels, lbl, sl, raw_geom, patch, grid_angle, grid_strength, params, ai_precision=True
                 )
-                if fitted is not None:
-                    reg_geom, rect_score, angle_deg = fitted
-                else:
-                    reg_geom, rect_score, angle_deg = regularize_building_footprint(
-                        raw_geom, simplify_tol_m=max(0.28, params.simplify_tol_m), orthogonalize=True
+                if fitted is None:
+                    continue
+                reg_geom, rect_score, angle_deg = fitted
+            elif params.footprint_mode == "smart_architectural":
+                if raw_rect >= 0.72 and sl is not None:
+                    fitted = fit_compact_building_quad(
+                        labels, lbl, sl, raw_geom, patch, grid_angle, grid_strength, params, ai_precision=True
                     )
+                    if fitted is not None:
+                        reg_geom, rect_score, angle_deg = fitted
+                    else:
+                        reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                            raw_geom, simplify_tol_m=max(0.28, params.simplify_tol_m), orthogonalize=True
+                        )
+                else:
+                    cad_fit = _fit_rectilinear_cad_polygon(
+                        labels, lbl, sl, raw_geom, patch, grid_angle, grid_strength, gsd
+                    )
+                    if cad_fit is not None:
+                        reg_geom, rect_score, angle_deg = cad_fit
+                    else:
+                        reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                            raw_geom,
+                            simplify_tol_m=max(0.28, params.simplify_tol_m),
+                            orthogonalize=params.orthogonalize,
+                        )
+            elif params.footprint_mode == "contour":
+                reg_geom, rect_score, angle_deg = regularize_building_footprint(
+                    raw_geom, simplify_tol_m=max(0.22, params.simplify_tol_m * 0.8), orthogonalize=False
+                )
             else:
                 reg_geom, rect_score, angle_deg = regularize_building_footprint(
-                    raw_geom,
-                    simplify_tol_m=max(0.28, params.simplify_tol_m),
-                    orthogonalize=params.orthogonalize,
+                    raw_geom, simplify_tol_m=max(0.28, params.simplify_tol_m), orthogonalize=params.orthogonalize
                 )
-        elif params.footprint_mode == "contour":
-            reg_geom, rect_score, angle_deg = regularize_building_footprint(
-                raw_geom, simplify_tol_m=max(0.22, params.simplify_tol_m * 0.8), orthogonalize=False
-            )
-        else:
-            reg_geom, rect_score, angle_deg = regularize_building_footprint(
-                raw_geom, simplify_tol_m=max(0.28, params.simplify_tol_m), orthogonalize=params.orthogonalize
-            )
+            unit_pairs = [(reg_geom, angle_deg)]
 
-        # Partition contiguous attached row-house blocks into flush-touching individual units
-        unit_geoms = _partition_attached_row_block(
-            reg_geom=reg_geom,
-            lbl=lbl,
-            sl=sl,
-            labels=labels,
-            patch=patch,
-            prob_edge=prob_edge,
-            lum=lum,
-            gsd=gsd,
-            min_bldg_area_m2=params.min_bldg_area_m2,
-        )
-
-        for unit_geom in unit_geoms:
+        for unit_geom, u_angle_deg in unit_pairs:
             if aoi_geom_5253 is not None and not aoi_geom_5253.isEmpty():
                 cent = unit_geom.centroid()
                 if not aoi_geom_5253.contains(cent):
@@ -1868,7 +2087,7 @@ def _extract_buildings_from_ai_patch(
                     perimeter_m=round(perim, 2),
                     compactness=round(compactness, 4),
                     rectangularity=round(u_rect, 4),
-                    orientation_deg=round(angle_deg, 2),
+                    orientation_deg=round(u_angle_deg, 2),
                     spectral_score=round(p_val, 4),
                     confidence=round(conf, 3),
                     crown_diam_m=0.0,
@@ -2112,12 +2331,12 @@ def run_extraction_pipeline(
         )
         max_span = max(bbox.width(), bbox.height(), 1.0)
         if getattr(params, "auto_scale_gsd", True):
-            if max_span <= 450.0:
-                effective_gsd = 0.35
-            elif max_span <= 1100.0:
-                effective_gsd = 0.45
-            elif max_span <= 2400.0:
-                effective_gsd = round(max(0.55, max_span / 2200.0), 3)
+            if max_span <= 650.0:
+                effective_gsd = 0.32
+            elif max_span <= 1300.0:
+                effective_gsd = 0.42
+            elif max_span <= 2500.0:
+                effective_gsd = round(max(0.55, max_span / 2400.0), 3)
             else:
                 # City / metropolitan scale (e.g. 5 km - 50 km): keep AI grid <= 2x2 chunks (<= 1800 px)
                 effective_gsd = round(max(1.10, max_span / 1800.0), 3)

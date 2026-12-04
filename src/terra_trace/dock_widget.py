@@ -520,7 +520,7 @@ class TerraTraceDockWidget(QDockWidget):
         self.spn_min_bldg = QDoubleSpinBox()
         self.spn_min_bldg.setRange(4.0, 5000.0)
         self.spn_min_bldg.setDecimals(1)
-        self.spn_min_bldg.setValue(34.0)
+        self.spn_min_bldg.setValue(42.0)
 
         self.lbl_mbi_thresh = QLabel()
         self.lbl_mbi_thresh.setObjectName("fieldLabel")

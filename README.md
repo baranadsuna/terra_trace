@@ -1,4 +1,4 @@
-# TerraTrace: AI Satellite Building & Canopy Extractor (`v3.2.0`)
+# TerraTrace: AI Satellite Building & Canopy Extractor (`v3.3.0`)
 
 Clean-room 100% English QGIS 3 & QGIS 4 (`Qt5` & `Qt6`) plugin for automated Deep Learning ONNX building footprint extraction and individual tree crown delineation from local GeoTIFF orthophotos or live XYZ/WMS satellite imagery inside interactive canvas study areas.
 

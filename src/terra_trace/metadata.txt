@@ -4,7 +4,7 @@ qgisMinimumVersion=3.22
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Deep Learning ONNX (HOTOSM DINOv3 + UPerNet) building footprint extraction and individual tree crown delineation from RGB/multispectral satellite imagery in EPSG:5253.
-version=3.2.0
+version=3.3.0
 author=Baran Adsuna
 email=baranadsuna@github.io
 about=TerraTrace extracts individual architectural building footprints (rectangular, L-shaped, and curved corner blocks) and individual tree crowns directly from local GeoTIFF orthophotos or live XYZ/WMS satellite layers inside an interactive canvas rectangle, custom polygon, or vector AOI layer. Powered by pre-trained ONNX Deep Learning (HOTOSM fAIr DINOv3-S/16 + UPerNet with boundary-seam instance separation and GeoBase U-Net fast option), offline MBI/OBIA fallback, NDVI/ExG-VARI vegetation radiometry, and immersion watershed crown segmentation. Enforces TUREF / TM30 (EPSG:5253) planar geometry, adaptive multi-scale resolution (micro parcel to city scale), full QGIS 3 & QGIS 4 (Qt5/Qt6) compatibility, and a card-structured Studio UI.
@@ -18,7 +18,8 @@ experimental=False
 deprecated=False
 hasProcessingProvider=yes
 license=GPL-3.0-or-later
-changelog=3.2.0 - Minimalist single-screen Studio UI redesign: stripped all tabs and visual clutter down to Imagery, Study Area (Box / Polygon / Circle with persistent map highlight), Buildings/Trees toggles, a single bold extraction CTA, and a clean hidden-by-default Advanced options drawer.
+changelog=3.3.0 - Ground-truth calibrated accuracy and efficiency release: added active-mask ONNX tile skipping for rotated/circular AOIs, tree-shadow-immune cast-shadow verification eliminating park pavilions and flat courts, shadow-backed concrete roof recovery, rectilinear 1.10 m CAD grid regularization for L/U-blocks, and percentile-preserved row-house unit partitioning with flush shared party walls.
+  3.2.0 - Minimalist single-screen Studio UI redesign: stripped all tabs and visual clutter down to Imagery, Study Area (Box / Polygon / Circle with persistent map highlight), Buildings/Trees toggles, a single bold extraction CTA, and a clean hidden-by-default Advanced options drawer.
   3.1.0 - Added interactive Draw Circle AOI map tool + persistent map-canvas AOI highlight overlay, directional cast-shadow 3D elevation verification (eliminates sports courts, benches, and trash bins), close-building pinch separation + contiguous row-house unit party-wall partitioning, and streamlined pure English-only Studio UI.
   3.0.1 - Fixed QGIS 3.44+ TypeError on MultiPolygon/GeometryCollection regularization via safe polygon sanitization, upgraded overlap resolution & chunk deduplication to O(N log N) C++ QgsSpatialIndex, added city-scale (5-50 km) bounded pixel/memory budget with periodic GC, and kept UI responsive during large runs.
   3.0.0 - Deep Learning ONNX Engine Upgrade: integrated HOTOSM fAIr DINOv3-S/16 + UPerNet (3-class interior/boundary/background) and GeoBase U-Net via onnxruntime with boundary-carved instance separation, Smart Architectural regularization (exact rectangles + L/curved preservation), micro-parcel 90m context padding, and live AI cache status telemetry.
